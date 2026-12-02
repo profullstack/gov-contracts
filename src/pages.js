@@ -343,6 +343,12 @@ export async function submissionPage({ b, s, account }) {
 @keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 60%,transparent)}100%{box-shadow:0 0 0 10px transparent}}
 #sub-steps tr.new{animation:flash 1.2s ease-out}@keyframes flash{from{background:color-mix(in srgb,var(--acc) 25%,transparent)}to{background:transparent}}
 #sub-shot{max-width:100%;border:1px solid var(--line);border-radius:10px;display:block}
+#sub-shot[hidden],#sub-wait[hidden]{display:none}
+#sub-wait{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;aspect-ratio:16/10;border:1px dashed var(--line);border-radius:10px;color:var(--mute);text-align:center;padding:16px}
+#sub-wait .spin{width:34px;height:34px;border:3px solid color-mix(in srgb,var(--mute) 30%,transparent);border-top-color:var(--acc2);border-radius:50%;animation:spin .9s linear infinite}
+#sub-wait.idle .spin{display:none}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){#sub-wait .spin{animation-duration:3s}}
 .sub-grid{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}@media(min-width:980px){.sub-grid{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}}
 </style>
 <p class="note"><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a> / <a href="/submissions">submissions</a></p>
@@ -363,7 +369,7 @@ export async function submissionPage({ b, s, account }) {
 <form method="post" action="/s/${encodeURIComponent(s.id)}/submit" id="sub-again" hidden><button class="primary">Submit again</button></form>
 <a class="btn" id="sub-pdf" href="/submissions/${h(b.id)}.pdf" hidden>Proposal PDF</a></div>
 <div class="sub-grid">
-<div><h2>Browser</h2><img id="sub-shot" alt="The agent's browser" hidden><p class="note" id="sub-noshot">The browser's screen appears here once the agent opens it.</p></div>
+<div><h2>Browser</h2><img id="sub-shot" alt="The agent's browser" hidden><div id="sub-wait" role="status" aria-live="polite"><div class="spin" aria-hidden="true"></div><p class="note" id="sub-noshot">Waiting for the agent's browser...</p></div></div>
 <div><h2>Steps</h2><div class="tw"><table><thead><tr><th>Time</th><th>Stage</th><th>What</th></tr></thead><tbody id="sub-steps"></tbody></table></div></div>
 </div>
 <script>
@@ -393,7 +399,25 @@ export async function submissionPage({ b, s, account }) {
     $('sub-error-row').hidden = !st.error; $('sub-error').textContent = st.error || '';
     $('sub-human').hidden = st.status !== 'waiting_human'; $('sub-human-reason').textContent = st.human_reason || '';
     $('sub-cancel').hidden = !live; $('sub-again').hidden = live || st.status === 'submitted'; $('sub-pdf').hidden = !st.has_pdf;
-    if (st.shot) { $('sub-shot').src = 'data:image/jpeg;base64,' + st.shot; $('sub-shot').hidden = false; $('sub-noshot').hidden = true; }
+    showShot(st.shot, live);
+  };
+  // A frame goes on screen only once it decodes: a spinner until then, never a broken image.
+  // The type comes from the bytes (screenshots arrive as JPEG, PNG or WebP).
+  const mimeOf = (b64) => (b64.startsWith('iVBOR') ? 'image/png' : b64.startsWith('UklGR') ? 'image/webp' : 'image/jpeg');
+  let shown = '';
+  const waiting = (live) => {
+    if (shown) return;
+    $('sub-wait').className = live ? '' : 'idle';
+    $('sub-noshot').textContent = live ? "Waiting for the agent's browser..." : 'No screen was captured for this submission.';
+  };
+  const showShot = (b64, live) => {
+    if (!b64 || typeof b64 !== 'string' || b64.length < 40) return waiting(live);
+    if (b64 === shown) return;
+    const src = 'data:' + mimeOf(b64) + ';base64,' + b64;
+    const im = new Image();
+    im.onload = () => { if (!im.naturalWidth) return waiting(live); shown = b64; $('sub-shot').src = src; $('sub-shot').hidden = false; $('sub-wait').hidden = true; };
+    im.onerror = () => waiting(live);
+    im.src = src;
   };
   const tick = () => { const s = Math.round((Date.now() - Date.parse(st.updated_at)) / 1000); $('sub-ago').textContent = DONE.includes(st.status) ? '' : 'last activity ' + (s < 2 ? 'just now' : s + ' s ago'); };
   steps.forEach((e) => row(e, false));
