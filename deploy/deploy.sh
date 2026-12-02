@@ -1,8 +1,16 @@
 #!/bin/sh
 # Deploy gov-contracts to c0mpute Apps (run on a box with the c0mpute CLI and
 # the owner key, i.e. dev2). State lives in /data (SQLite), snapshotted every
-# 30 s and restored on redeploy or failover. Primary vienna2, dev2 allowed as
-# the second holder. The Moshpit name gov.procurement points at the app id.
+# 30 s and restored on redeploy or failover. Pinned to vienna2 only: with dev2
+# allowed too, rendezvous ranked dev2 first for this app id, and dev2 (at its
+# max_apps cap, disk under the 20 GiB floor) never started it, so the app sat
+# at 0 holders. Add dev2 back once it has a free slot. The Moshpit name
+# gov.procurement points at the app id 2ddee88236774fc556e7.
+#
+# A node at max_apps reports free_mb = 0 and is never picked (placement::fill),
+# and standbys count toward max_apps. vienna2 was raised 8 -> 10 for this app.
+# Secrets are sealed to the holders that exist AT DEPLOY TIME: after a new
+# holder takes a copy, deploy again so it gets them.
 #
 #   sh deploy/deploy.sh
 #
@@ -15,7 +23,6 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-DEV2=12D3KooWSFxwveBjrGy4n1Djg3vpQD5aHPCXYCQHZWruffig7P4J
 VIENNA2=12D3KooWS4GCJ6c46n3yN6vKTAmQ2Faqx1Yufvkhob6bJxgFtvuX
 
 exec c0mpute apps deploy . \
@@ -28,5 +35,4 @@ exec c0mpute apps deploy . \
   --state /data \
   --snapshot-secs 30 \
   --wait-secs 300 \
-  --host "$VIENNA2" \
-  --host "$DEV2"
+  --host "$VIENNA2"
