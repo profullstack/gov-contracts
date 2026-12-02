@@ -71,6 +71,14 @@ test('queue page: signed-out goes to CoinPay sign-in; operator key sees cards', 
   const html = await page.text();
   assert.match(html, /Review and submit \(by hand\)/);
   assert.match(html, /Mark done/);
+  // Every bid card can be handed to the agents in one click.
+  assert.match(html, /<form method="post" action="\/s\/lacounty%3A50513\/submit"/);
+  assert.match(html, /<button class="primary">Automate: submit with agents<\/button>/);
+  // While a submission runs, the card links to it instead of offering a second one.
+  const b = S.createSubmission({ solicitation_id: 'lacounty:50513', authorized_by: 'test' });
+  const busy = await (await app.request('/queue', { headers: OP })).text();
+  assert.doesNotMatch(busy, /<button class="primary">Automate: submit with agents<\/button>/);
+  assert.match(busy, new RegExp(`/submissions/${b.id}`));
 });
 
 test('MCP: public tools work; operator tools refuse without the key', async () => {
