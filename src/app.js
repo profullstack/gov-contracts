@@ -1,0 +1,266 @@
+import { Hono } from 'hono';
+import { descriptor } from '@profullstack/footer';
+import { throttle } from '@profullstack/throttle/hono';
+import { createGateway } from '@profullstack/x402-gateway';
+import { SITE, me, mountAuth, operator } from './auth.js';
+import { aiStatus } from './ai.js';
+import { handleMcp, TOOL_NAMES } from './mcp.js';
+import {
+  ICON, MANIFEST, SW, docsPage, homePage, messagePage, proposalPage, queuePage, solicitationPage, solicitationsPage,
+} from './pages.js';
+import { getDaemon, ingestDigest, ingestSource, workTick } from './pipeline.js';
+import { publicSolicitation, startDraft } from './service.js';
+import { listSources } from './sources/index.js';
+import {
+  documentsFor, getIntervention, getProposal, getSolicitation, latestProposal, listInterventions, openDb, resolveIntervention, searchSolicitations, stats,
+} from './store.js';
+import { HUMAN_ONLY } from './safety.js';
+import { VERSION } from './version.js';
+
+openDb();
+export const app = new Hono();
+
+/** The caller behind the pit.world relay and the c0mpute gateway: first X-Forwarded-For hop. */
+function identify(request) {
+  const first = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  return first || 'local';
+}
+
+/** $1 USDC day pass (CoinPay / x402) once a caller passes the free rate. Off until the CoinPay keys are set. */
+function paywall(env = process.env) {
+  if (!env.COINPAY_X402_KEY || !env.CRAWL_PAY_TO) return null;
+  return createGateway({
+    siteUrl: SITE.replace(/\/$/, ''),
+    coinpay: { apiKey: env.COINPAY_X402_KEY },
+    payTo: env.CRAWL_PAY_TO,
+    priceCents: Number(env.PASS_PRICE_CENTS || 100),
+    passMinutes: 1440,
+    contact: 'mailto:hello@profullstack.com',
+    appPaths: ['/health', '/docs', '/llms.txt'],
+  });
+}
+
+const gateway = paywall();
+const limiter = throttle({
+    gateway: gateway || undefined,
+    limit: Number(process.env.RATE_LIMIT_PER_MIN || 60),
+    headroom: 1,
+    identify,
+    rules: [
+      { path: '/health', open: true },
+      { path: '/robots.txt', open: true },
+      { path: '/llms.txt', open: true },
+      { path: '/hooks/', open: true },
+      { path: '/auth/', open: true },
+      { path: '/sw.js', open: true },
+      { path: '/icon.svg', open: true },
+      { path: '/manifest.webmanifest', open: true },
+    ],
+});
+// Operators are never metered.
+app.use('*', (c, next) => (operator(c) ? next() : limiter(c, next)));
+
+app.use('*', async (c, next) => {
+  await next();
+  c.header('x-content-type-options', 'nosniff');
+  c.header('referrer-policy', 'strict-origin-when-cross-origin');
+  if (c.req.path.startsWith('/api/') || c.req.path === '/mcp') {
+    c.header('access-control-allow-origin', '*');
+    c.header('access-control-allow-headers', 'content-type, authorization, mcp-session-id, mcp-protocol-version');
+    c.header('access-control-allow-methods', 'GET, POST, OPTIONS');
+    c.header('access-control-expose-headers', 'mcp-session-id');
+  }
+});
+app.options('/api/*', (c) => c.body(null, 204));
+app.options('/mcp', (c) => c.body(null, 204));
+
+mountAuth(app);
+
+const html = async (c, p, status = 200) => {
+  c.header('cache-control', 'no-store');
+  return c.html(await p, status);
+};
+const needOperatorPage = async (c) => {
+  if (!me(c)) return c.redirect(`/signin?next=${encodeURIComponent(c.req.path)}`, 302);
+  const m = await messagePage({ title: 'Operators only', message: 'You are signed in with CoinPay, but this queue belongs to the bidder\'s operators. Ask an operator to add your CoinPay account.', signedIn: me(c), status: 403 });
+  return c.html(m.html, 403);
+};
+
+/* ------------------------------------------------------------------- pages -- */
+
+app.get('/', (c) => {
+  const isOp = !!operator(c);
+  const top = searchSolicitations({ order: isOp ? 'fit' : 'new', limit: 12 }).map((s) => publicSolicitation(s, isOp));
+  return html(c, homePage({ stats: stats(), top, signedIn: me(c), isOperator: isOp, error: c.req.query('signin_error') }));
+});
+
+app.get('/solicitations', (c) => {
+  const isOp = !!operator(c);
+  const { q, level, source } = c.req.query();
+  const rows = searchSolicitations({ q, level, source, order: isOp ? 'fit' : 'due', limit: 200 }).map((s) => publicSolicitation(s, isOp));
+  return html(c, solicitationsPage({ rows, q, level, source, signedIn: me(c), isOperator: isOp }));
+});
+
+app.get('/s/:id', async (c) => {
+  const s = getSolicitation(c.req.param('id'));
+  if (!s) { const m = await messagePage({ title: 'Not found', message: 'No such solicitation.', status: 404 }); return c.html(m.html, 404); }
+  const isOp = !!operator(c);
+  return html(c, solicitationPage({ s: publicSolicitation(s, isOp), docs: documentsFor(s.id, { withText: false }), proposal: isOp ? latestProposal(s.id) : null, isOperator: isOp, signedIn: me(c) }));
+});
+
+app.post('/s/:id/draft', async (c) => {
+  if (!operator(c)) return needOperatorPage(c);
+  try { startDraft(c.req.param('id')); } catch { return c.redirect('/queue', 303); }
+  return c.redirect(`/s/${encodeURIComponent(c.req.param('id'))}?drafting=1`, 303);
+});
+
+app.get('/queue', (c) => {
+  const op = operator(c);
+  if (!op) return needOperatorPage(c);
+  const status = ['open', 'done', 'dismissed', 'all'].includes(c.req.query('status')) ? c.req.query('status') : 'open';
+  const all = listInterventions({ status: 'all', limit: 500 });
+  const counts = { open: 0, done: 0, dismissed: 0, all: all.length };
+  for (const i of all) counts[i.status]++;
+  return html(c, queuePage({ items: status === 'all' ? all : all.filter((i) => i.status === status), status, counts, account: op }));
+});
+
+app.post('/queue/:id', async (c) => {
+  const op = operator(c);
+  if (!op) return needOperatorPage(c);
+  const form = await c.req.parseBody();
+  const r = resolveIntervention(c.req.param('id'), { status: String(form.status || ''), note: String(form.note || ''), by: op.coinpay_sub || op.id });
+  if (!r) return c.redirect('/queue', 303);
+  return c.redirect(`/queue#iv-${r.id}`, 303);
+});
+
+app.get('/p/:id', async (c) => {
+  const op = operator(c);
+  if (!op) return needOperatorPage(c);
+  const raw = c.req.param('id');
+  const md = raw.endsWith('.md');
+  const p = getProposal(md ? raw.slice(0, -3) : raw);
+  if (!p) { const m = await messagePage({ title: 'Not found', message: 'No such proposal.', status: 404 }); return c.html(m.html, 404); }
+  if (md) {
+    c.header('content-type', 'text/markdown; charset=utf-8');
+    c.header('content-disposition', `attachment; filename="proposal-${p.id}-v${p.version}.md"`);
+    return c.body(p.markdown);
+  }
+  return html(c, proposalPage({ p, s: getSolicitation(p.solicitation_id), account: op }));
+});
+
+app.get('/docs', (c) => html(c, docsPage({ signedIn: me(c) })));
+
+/* --------------------------------------------------------------------- API -- */
+
+const json = (c, data, status = 200) => c.json(data, status);
+const needOp = (c) => json(c, { error: { code: 'operator_only', message: 'Send Authorization: Bearer <operator key>, or sign in as an operator.' } }, 401);
+
+app.get('/api/v1/solicitations', (c) => {
+  const isOp = !!operator(c);
+  const { q, level, source, order, limit, offset, status, min_fit } = c.req.query();
+  const rows = searchSolicitations({ q, level, source, order: order || (isOp ? 'fit' : 'due'), limit, offset, status: isOp ? status : undefined, minFit: isOp && min_fit ? Number(min_fit) : null });
+  return json(c, { data: rows.map((s) => publicSolicitation(s, isOp)), meta: { count: rows.length, version: VERSION } });
+});
+app.get('/api/v1/solicitations/:id', (c) => {
+  const isOp = !!operator(c);
+  const s = getSolicitation(c.req.param('id'));
+  if (!s) return json(c, { error: { code: 'not_found' } }, 404);
+  const p = isOp ? latestProposal(s.id) : null;
+  return json(c, { data: { ...publicSolicitation(s, isOp), documents: documentsFor(s.id, { withText: false }), ...(p ? { proposal: { id: p.id, version: p.version, status: p.status } } : {}) } });
+});
+app.get('/api/v1/sources', async (c) => json(c, { data: await listSources() }));
+app.get('/api/v1/stats', (c) => json(c, { data: stats() }));
+app.get('/api/v1/rules', (c) => json(c, { data: { human_only: HUMAN_ONLY } }));
+
+app.get('/api/v1/interventions', (c) => {
+  if (!operator(c)) return needOp(c);
+  return json(c, { data: listInterventions({ status: c.req.query('status') || 'open', kind: c.req.query('kind') }) });
+});
+app.get('/api/v1/interventions/:id', (c) => {
+  if (!operator(c)) return needOp(c);
+  const iv = getIntervention(c.req.param('id'));
+  return iv ? json(c, { data: iv }) : json(c, { error: { code: 'not_found' } }, 404);
+});
+app.post('/api/v1/interventions/:id', async (c) => {
+  const op = operator(c);
+  if (!op) return needOp(c);
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const r = resolveIntervention(c.req.param('id'), { status: body.status, note: body.note, by: op.coinpay_sub || op.id });
+    return r ? json(c, { data: r }) : json(c, { error: { code: 'not_found' } }, 404);
+  } catch (e) {
+    return json(c, { error: { code: 'bad_request', message: e.message } }, 400);
+  }
+});
+app.get('/api/v1/proposals/:id', (c) => {
+  if (!operator(c)) return needOp(c);
+  const p = getProposal(c.req.param('id')) || latestProposal(c.req.param('id'));
+  if (!p) return json(c, { error: { code: 'not_found' } }, 404);
+  if (c.req.query('format') === 'md') return c.body(p.markdown, 200, { 'content-type': 'text/markdown; charset=utf-8' });
+  return json(c, { data: p });
+});
+app.post('/api/v1/solicitations/:id/draft', (c) => {
+  if (!operator(c)) return needOp(c);
+  try { return json(c, { data: startDraft(c.req.param('id')) }, 202); } catch { return json(c, { error: { code: 'not_found' } }, 404); }
+});
+app.post('/api/v1/ingest/digest', async (c) => {
+  if (!operator(c)) return needOp(c);
+  const ct = c.req.header('content-type') || '';
+  const text = ct.includes('json') ? (await c.req.json().catch(() => ({}))).text : await c.req.text();
+  if (!text || String(text).length > 200_000) return json(c, { error: { code: 'bad_request', message: 'Send the digest body as {"text": "..."} or text/plain (max 200 KB).' } }, 400);
+  return json(c, { data: await ingestDigest(String(text)) });
+});
+app.post('/api/v1/run/:job', async (c) => {
+  if (!operator(c)) return needOp(c);
+  const job = c.req.param('job');
+  try {
+    if (job === 'work') return json(c, { data: await workTick() });
+    const m = /^ingest-(\w+)$/.exec(job);
+    if (m) return json(c, { data: await ingestSource(m[1]) });
+    return json(c, { error: { code: 'not_found', message: 'jobs: ingest-sam, ingest-lacounty, work' } }, 404);
+  } catch (e) {
+    return json(c, { error: { code: 'job_failed', message: String(e?.message || e).slice(0, 300) } }, 502);
+  }
+});
+app.get('/api/v1/daemon', async (c) => {
+  if (!operator(c)) return needOp(c);
+  const d = getDaemon();
+  return json(c, { data: d ? await d.status() : null, ai: aiStatus() });
+});
+
+app.all('/mcp', (c) => handleMcp(c.req.raw));
+
+// CoinPay business webhook (payments are settled by the x402 gateway; this only acknowledges).
+app.post('/hooks/coinpay', (c) => c.body(null, 204));
+
+app.all('/api/*', (c) => json(c, { error: { code: 'not_found', message: 'See /docs#api' } }, 404));
+
+/* ---------------------------------------------------------------- plumbing -- */
+
+app.get('/health', (c) => c.json({ ok: true, version: VERSION }));
+app.get('/manifest.webmanifest', (c) => c.body(JSON.stringify(MANIFEST), 200, { 'content-type': 'application/manifest+json' }));
+app.get('/sw.js', (c) => c.body(SW, 200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' }));
+app.get('/icon.svg', (c) => c.body(ICON, 200, { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' }));
+app.get('/robots.txt', (c) => c.text('User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /queue\nDisallow: /p/\n'));
+app.get('/.well-known/openwebring.json', (c) => c.json(descriptor({ site: SITE, name: 'gov.procurement', madeBy: 'both' })));
+app.get('/llms.txt', (c) => c.text(`# gov.procurement
+
+> Government contract opportunities (SAM.gov, County of Los Angeles, forwarded bid digests), read and scored for fit, with proposal drafts. Every submission, registration, signature, price and agency contact is a human step; the system never does them.
+
+- API: ${SITE}api/v1/solicitations, ${SITE}api/v1/sources, ${SITE}api/v1/stats
+- MCP: ${SITE}mcp (tools: ${TOOL_NAMES.join(', ')})
+- CLI: npx @profullstack/gov-contracts
+- Docs: ${SITE}docs
+`));
+app.get('/install.sh', (c) => c.body(`#!/bin/sh
+# gov-contracts CLI + TUI. Needs Node 24+.
+set -eu
+if ! command -v node >/dev/null 2>&1; then echo "gov-contracts needs Node.js 24 or newer: https://nodejs.org" >&2; exit 1; fi
+npm install -g @profullstack/gov-contracts@latest
+echo "Installed. Try: gov-contracts search software"
+`, 200, { 'content-type': 'text/x-shellscript; charset=utf-8' }));
+
+app.notFound(async (c) => {
+  const m = await messagePage({ title: 'Not found', message: 'Nothing here. <a href="/">Home</a>', status: 404 });
+  return c.html(m.html, 404);
+});

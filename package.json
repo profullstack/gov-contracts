@@ -1,0 +1,49 @@
+{
+  "name": "@profullstack/gov-contracts",
+  "version": "0.1.0",
+  "description": "Find government contract opportunities (SAM.gov, LA County, forwarded bid digests), read the RFP, score the fit, draft a proposal and queue every human step. Never submits anything on its own. API, CLI, MCP, TUI and PWA.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Profullstack, Inc.",
+  "homepage": "https://gov.procurement.pit.world",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/profullstack/gov-contracts.git"
+  },
+  "keywords": ["government contracts", "rfp", "procurement", "sam.gov", "proposals", "mcp", "bids"],
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@10.34.6",
+  "bin": {
+    "gov-contracts": "bin/gov-contracts.js"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./sources": "./src/sources/index.js",
+    "./digest": "./src/sources/digest.js",
+    "./fit": "./src/fit.js",
+    "./safety": "./src/safety.js",
+    "./server": "./src/app.js"
+  },
+  "files": ["bin", "src", "public", "README.md", "LICENSE"],
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "DB_PATH=:memory: GOV_OFFLINE=1 node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@profullstack/ai-providers": "0.3.3",
+    "@profullstack/coinpay-onboard": "0.5.1",
+    "@profullstack/footer": "0.7.3",
+    "@profullstack/scraper-daemon": "0.4.0",
+    "@profullstack/stack": "0.6.2",
+    "@profullstack/throttle": "0.5.2",
+    "@profullstack/x402-gateway": "0.20.0",
+    "hono": "^4.13.23",
+    "unpdf": "2.2.3",
+    "zod": "^4.6.7"
+  }
+}

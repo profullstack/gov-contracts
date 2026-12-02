@@ -1,0 +1,325 @@
+/**
+ * Server-rendered pages (no client framework). The queue cards follow myna's
+ * manual hand-off cards: what to do, the exact text to paste, a link to open,
+ * and Done / Dismiss with a note.
+ */
+import { footerHtml } from '@profullstack/footer';
+import { HUMAN_ONLY } from './safety.js';
+import { SITE } from './auth.js';
+import { VERSION } from './version.js';
+
+const HOST = new URL(SITE).host;
+export const h = (v) => String(v ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+
+let pitFooter = { html: '', at: 0 };
+/** pit.world network footer (pit.world, *.pit.world and Moshpit names). Server-side, cached 1 h, 3 s timeout, nothing on error. */
+async function pitWorldFooter() {
+  if (process.env.GOV_OFFLINE === '1') return '';
+  if (Date.now() - pitFooter.at < 3600_000) return pitFooter.html;
+  try {
+    const r = await fetch(`https://pit.world/snippets/footer.html?site=${encodeURIComponent(HOST)}`, { signal: AbortSignal.timeout(3000) });
+    if (r.ok) pitFooter = { html: await r.text(), at: Date.now() };
+    else pitFooter.at = Date.now() - 3000_000;
+  } catch {
+    pitFooter.at = Date.now() - 3000_000;
+  }
+  return pitFooter.html;
+}
+
+let ringFooter = { html: '', at: 0 };
+/** Site links + the Profullstack webring row (server-rendered). */
+async function siteFooter() {
+  if (ringFooter.html && Date.now() - ringFooter.at < 900_000) return ringFooter.html;
+  const fallback = '<footer class="foot"><p>gov.procurement · <a href="/docs">Docs</a> · <a href="/llms.txt">llms.txt</a></p></footer>';
+  if (process.env.GOV_OFFLINE === '1') return fallback;
+  try {
+    const html = await footerHtml({
+      site: SITE,
+      name: 'gov.procurement',
+      since: 2026,
+      links: [
+        { label: 'Docs', href: '/docs' },
+        { label: 'MCP', href: '/docs#mcp' },
+        { label: 'llms.txt', href: '/llms.txt' },
+        { label: 'Source', href: 'https://github.com/profullstack/gov-contracts' },
+      ],
+    });
+    ringFooter = { html, at: Date.now() };
+  } catch {
+    ringFooter = { html: fallback, at: Date.now() - 600_000 };
+  }
+  return ringFooter.html;
+}
+
+const CSS = `
+:root{--bg:#0c0f14;--fg:#e8edf4;--mute:#97a3b3;--acc:#ffb547;--acc2:#6cc6ff;--card:#141922;--line:#263041;--ok:#5be08a;--bad:#ff7a7a}
+@media (prefers-color-scheme: light){:root{--bg:#f7f8fb;--fg:#121722;--mute:#566173;--acc:#b86b00;--acc2:#0b6fb0;--card:#fff;--line:#dde3ec;--ok:#167a3e;--bad:#b42323}}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+a{color:var(--acc2)}code,pre,textarea{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px}
+header.top,main{max-width:1100px;margin:0 auto;padding:0 16px}
+header.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding-top:16px;padding-bottom:6px}
+.brand{font-weight:800;font-size:20px;text-decoration:none;color:var(--fg)}.brand span{color:var(--acc)}
+nav a{margin-left:14px;text-decoration:none}
+h1{font-size:clamp(26px,4.6vw,42px);line-height:1.12;margin:26px 0 10px}h2{margin:28px 0 10px}
+.lede{color:var(--mute);font-size:18px;max-width:780px}
+.pill{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 9px;font-size:12px;color:var(--mute);margin-right:4px}
+.pill.fit{color:var(--bg);background:var(--acc);border-color:var(--acc);font-weight:700}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:18px 0}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}.stat b{display:block;font-size:26px}.stat span{color:var(--mute);font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:14px}td,th{border-bottom:1px solid var(--line);padding:8px;text-align:left;vertical-align:top}th{color:var(--mute);font-weight:600}
+.tw{overflow-x:auto}
+.cards{display:grid;gap:14px;margin:16px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.card .eyebrow{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--acc);font-weight:700}
+.card h3{margin:4px 0 8px;font-size:18px}.card .meta{color:var(--mute);font-size:13px;margin-bottom:8px}
+.card ol,.card ul{margin:6px 0 10px 20px;padding:0}
+.card textarea{width:100%;min-height:180px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+button,.btn{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 13px;font:inherit;cursor:pointer;text-decoration:none;display:inline-block}
+.btn.primary,button.primary{background:var(--acc);color:#111;border-color:var(--acc);font-weight:700}
+input[type=text],input[type=search],select{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit}
+.note{color:var(--mute);font-size:14px}.warn{border-left:4px solid var(--acc);padding:8px 12px;background:var(--card);border-radius:8px}
+.err{color:var(--bad)}.ok{color:var(--ok)}
+pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;overflow:auto;white-space:pre-wrap}
+.foot{max-width:1100px;margin:40px auto 0;padding:0 16px;color:var(--mute)}
+`;
+
+async function layout({ title, description, path = '/', signedIn = null }, body) {
+  const [site, pit] = await Promise.all([siteFooter(), pitWorldFooter()]);
+  const auth = signedIn ? `<a href="/queue">Queue</a><a href="/signout">Sign out</a>` : `<a href="/signin?next=/queue">Sign in with CoinPay</a>`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${h(title)}</title>
+<meta name="description" content="${h(description)}">
+<link rel="canonical" href="${h(SITE.replace(/\/$/, '') + path)}">
+<meta property="og:title" content="${h(title)}"><meta property="og:description" content="${h(description)}"><meta property="og:site_name" content="gov.procurement">
+<meta name="theme-color" content="#0c0f14">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt">
+<style>${CSS}</style>
+<script type="module" data-webmcp src="https://cdn.jsdelivr.net/npm/@profullstack/webmcp@0.2.1/src/embed.js" data-mcp="/mcp" data-pages='{"home":"/","solicitations":"/solicitations","docs":"/docs"}'></script>
+</head>
+<body>
+<header class="top"><a class="brand" href="/">gov<span>.procurement</span></a><nav><a href="/solicitations">Solicitations</a><a href="/docs">Docs</a>${auth}</nav></header>
+<main>${body}</main>
+${site}
+${pit}
+<script>if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});</script>
+</body>
+</html>`;
+}
+
+/** Tiny markdown for card bodies: paragraphs, numbered and bullet lists. */
+export function mdLite(text) {
+  const out = [];
+  let list = null;
+  const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.trim();
+    const num = /^\d+\.\s+(.*)$/.exec(line);
+    const bul = /^[-*]\s+(.*)$/.exec(line);
+    if (num) { if (list !== 'ol') { close(); out.push('<ol>'); list = 'ol'; } out.push(`<li>${h(num[1])}</li>`); }
+    else if (bul) { if (list !== 'ul') { close(); out.push('<ul>'); list = 'ul'; } out.push(`<li>${h(bul[1])}</li>`); }
+    else if (!line) close();
+    else { close(); out.push(`<p>${h(line)}</p>`); }
+  }
+  close();
+  return out.join('');
+}
+
+const fitPill = (s) => (s.fit_score != null ? `<span class="pill fit" title="fit score">${h(s.fit_score)}</span>` : '');
+const due = (d) => (d ? h(String(d).slice(0, 10)) : '');
+
+function solTable(rows, { showFit }) {
+  if (!rows.length) return '<p class="note">Nothing here yet. The first ingest runs a minute after start; sources refresh every 6 hours.</p>';
+  return `<div class="tw"><table><thead><tr>${showFit ? '<th>Fit</th>' : ''}<th>Solicitation</th><th>Buyer</th><th>Due</th><th>Source</th></tr></thead><tbody>${rows
+    .map((s) => `<tr>${showFit ? `<td>${fitPill(s) || `<span class="pill">${h(s.status)}</span>`}</td>` : ''}<td><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a>${s.number ? `<div class="note">${h(s.number)}</div>` : ''}</td><td>${h(s.agency || '')}<div class="note">${h(s.level || '')}${s.region ? ' · ' + h(s.region) : ''}</div></td><td>${due(s.due_at)}</td><td>${h(s.source)}</td></tr>`)
+    .join('')}</tbody></table></div>`;
+}
+
+export async function homePage({ stats, top, signedIn, isOperator, error }) {
+  const body = `
+${error ? `<p class="warn err">${h(error)}</p>` : ''}
+<h1>Government contracts, read and drafted. Submitted by a person.</h1>
+<p class="lede">gov.procurement watches federal, state, county and city bid sources, reads each RFP, scores how well it fits what we do (software, security, automation, hardware rental), drafts a compliant proposal and puts every step that needs a human into one queue: price it, sign the forms, register on the portal, review and submit.</p>
+<div class="stats">
+<div class="stat"><b>${h(stats.open_solicitations)}</b><span>open solicitations</span></div>
+<div class="stat"><b>${h(stats.by_status?.scored || 0)}</b><span>scored, not drafted</span></div>
+<div class="stat"><b>${h(stats.drafts)}</b><span>proposal drafts</span></div>
+<div class="stat"><b>${h(stats.interventions_open)}</b><span>waiting on a person</span></div>
+</div>
+<p class="warn"><b>Never automatic:</b> ${Object.values(HUMAN_ONLY).join('; ')}. Those are queue cards only.</p>
+<h2>${isOperator ? 'Best fits' : 'Recently found'}</h2>
+${solTable(top, { showFit: isOperator })}
+<p><a class="btn" href="/solicitations">All open solicitations</a> ${signedIn ? '<a class="btn primary" href="/queue">Open the queue</a>' : '<a class="btn primary" href="/signin?next=/queue">Sign in with CoinPay</a>'}</p>
+<h2>Every surface</h2>
+<p>HTTP API at <code>/api/v1</code>, MCP at <code>/mcp</code>, CLI and TUI: <code>npx @profullstack/gov-contracts</code> (or <code>curl -fsSL ${h(SITE)}install.sh | sh</code>), and this page installs as an app. Public reads are free (60 a minute); past that a $1 USDC day pass over CoinPay / x402.</p>`;
+  return layout({ title: 'gov.procurement: government contract opportunities, read and drafted', description: 'Find federal, state and local government contract opportunities, read the RFP, score the fit and draft a proposal. Every submission stays a human step.', signedIn }, body);
+}
+
+export async function solicitationsPage({ rows, q, level, source, signedIn, isOperator }) {
+  const opt = (v, cur, label) => `<option value="${h(v)}"${v === cur ? ' selected' : ''}>${h(label)}</option>`;
+  const body = `<h1>Open solicitations</h1>
+<form class="row" method="get" action="/solicitations">
+<input type="search" name="q" value="${h(q || '')}" placeholder="software, permit, cybersecurity..." aria-label="Search">
+<select name="level" aria-label="Level">${opt('', level || '', 'Any level')}${['federal', 'state', 'county', 'city'].map((l) => opt(l, level, l)).join('')}</select>
+<select name="source" aria-label="Source">${opt('', source || '', 'Any source')}${['sam', 'lacounty', 'digest'].map((l) => opt(l, source, l)).join('')}</select>
+<button class="primary">Search</button></form>
+${solTable(rows, { showFit: isOperator })}`;
+  return layout({ title: 'Open solicitations · gov.procurement', description: 'Open government contract opportunities.', path: '/solicitations', signedIn }, body);
+}
+
+export async function solicitationPage({ s, docs, proposal, isOperator, signedIn }) {
+  const contacts = (s.contacts || []).map((c) => `${h(c.name || '')}${c.email ? ` &lt;${h(c.email)}&gt;` : ''}${c.phone ? ` ${h(c.phone)}` : ''}`).join('<br>');
+  const fit = isOperator && s.fit
+    ? `<div class="card"><div class="eyebrow">Fit ${h(s.fit_score)}/100 · ${h(s.fit.verdict || '')} · ${h(s.fit.method || '')}</div><p>${h(s.fit.summary || '')}</p>
+${s.fit.why?.length ? `<b>Why</b><ul>${s.fit.why.map((x) => `<li>${h(x)}</li>`).join('')}</ul>` : ''}
+${s.fit.risks?.length ? `<b>Risks</b><ul>${s.fit.risks.map((x) => `<li>${h(x)}</li>`).join('')}</ul>` : ''}
+${s.fit.requirements?.length ? `<b>Requirements</b><ul>${s.fit.requirements.map((x) => `<li>${h(x)}</li>`).join('')}</ul>` : ''}
+${s.fit.forms?.length ? `<b>Forms</b><ul>${s.fit.forms.map((x) => `<li>${h(x)}</li>`).join('')}</ul>` : ''}</div>`
+    : '';
+  const draftBtn = isOperator ? `<form method="post" action="/s/${encodeURIComponent(s.id)}/draft" class="row"><button class="primary">${proposal ? 'Draft again' : 'Draft a proposal'}</button>${proposal ? `<a class="btn" href="/p/${h(proposal.id)}">Proposal v${h(proposal.version)} (${h(proposal.status)})</a>` : ''}</form>` : '';
+  const body = `<p class="note"><a href="/solicitations">Solicitations</a> / ${h(s.source)}</p>
+<h1>${h(s.title)}</h1>
+<p><span class="pill">${h(s.level || '')}</span><span class="pill">${h(s.notice_type || 'notice')}</span>${s.set_aside ? `<span class="pill">${h(s.set_aside)}</span>` : ''}${s.naics ? `<span class="pill">NAICS ${h(s.naics)}</span>` : ''}</p>
+<table><tbody>
+<tr><th>Buyer</th><td>${h(s.agency || '')}</td></tr>
+<tr><th>Number</th><td>${h(s.number || 'n/a')}</td></tr>
+<tr><th>Due</th><td>${h(s.due_at || 'n/a')}</td></tr>
+<tr><th>Official page</th><td>${s.url ? `<a href="${h(s.url)}" rel="noopener" target="_blank">${h(s.url)}</a>` : 'Not linked: find it on the buyer\'s procurement page.'}</td></tr>
+${contacts ? `<tr><th>Contacts</th><td>${contacts}</td></tr>` : ''}
+</tbody></table>
+${fit}${draftBtn}
+<h2>Notice</h2><pre>${h((s.description || '').slice(0, 8000))}</pre>
+${docs.length ? `<h2>Documents read</h2><ul>${docs.map((d) => `<li>${d.url ? `<a href="${h(d.url)}" rel="noopener" target="_blank">${h(d.name || d.url)}</a>` : h(d.name || '')} <span class="note">${h(d.kind)}${d.text_chars ? ` · ${h(d.text_chars)} chars read` : ''}${d.error ? ` · <span class="err">${h(d.error)}</span>` : ''}</span></li>`).join('')}</ul>` : ''}`;
+  return layout({ title: `${s.title} · gov.procurement`, description: `${s.agency || ''} solicitation ${s.number || ''}, due ${s.due_at || 'n/a'}.`, path: `/s/${encodeURIComponent(s.id)}`, signedIn }, body);
+}
+
+const KIND_LABEL = {
+  submit_proposal: 'Review and submit',
+  set_price: 'Set the price',
+  sign_or_certify: 'Sign / certify',
+  register_vendor: 'Vendor registration',
+  decide_bid: 'Bid or no bid',
+  configure_source: 'Source setup',
+};
+
+export function cardHtml(iv) {
+  const resolved = iv.status !== 'open';
+  return `<article class="card" id="iv-${h(iv.id)}">
+<div class="eyebrow">${h(KIND_LABEL[iv.kind] || iv.kind)}${iv.due_at ? ` · due ${due(iv.due_at)}` : ''}${iv.fit_score != null ? ` · fit ${h(iv.fit_score)}` : ''}${resolved ? ` · ${h(iv.status)}` : ''}</div>
+<h3>${h(iv.title)}</h3>
+${iv.agency ? `<div class="meta">${h(iv.agency)}${iv.number ? ` · ${h(iv.number)}` : ''}${iv.solicitation_id ? ` · <a href="/s/${encodeURIComponent(iv.solicitation_id)}">solicitation</a>` : ''}${iv.proposal_id ? ` · <a href="/p/${h(iv.proposal_id)}">proposal</a>` : ''}</div>` : ''}
+${mdLite(iv.body)}
+${iv.copy_text ? `<textarea readonly id="copy-${h(iv.id)}" aria-label="Text to copy">${h(iv.copy_text)}</textarea><div class="note">${h(iv.copy_text.length)} characters</div>` : ''}
+<div class="row">
+${iv.copy_text ? `<button type="button" data-copy="copy-${h(iv.id)}">Copy</button>` : ''}
+${iv.open_url ? `<a class="btn" href="${h(iv.open_url)}" target="_blank" rel="noopener">Open</a>` : ''}
+${iv.kind === 'decide_bid' && !resolved ? `<form method="post" action="/s/${encodeURIComponent(iv.solicitation_id)}/draft"><button class="primary">Draft it</button></form>` : ''}
+</div>
+${resolved ? `<p class="note">${h(iv.status)} ${iv.resolved_at ? h(iv.resolved_at.slice(0, 16).replace('T', ' ')) : ''}${iv.note ? `: ${h(iv.note)}` : ''}</p>
+<form method="post" action="/queue/${h(iv.id)}"><input type="hidden" name="status" value="open"><button>Reopen</button></form>` : `<form method="post" action="/queue/${h(iv.id)}" class="row">
+<input type="text" name="note" placeholder="${iv.kind === 'submit_proposal' ? 'Confirmation number' : iv.kind === 'register_vendor' ? 'UEI / vendor number' : 'Note'}" aria-label="Note" style="flex:1;min-width:200px">
+<button class="primary" name="status" value="done">Mark done</button><button name="status" value="dismissed">Dismiss</button></form>`}
+</article>`;
+}
+
+const COPY_JS = `<script>document.addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(!b)return;const t=document.getElementById(b.dataset.copy);navigator.clipboard.writeText(t.value).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1500)})});</script>`;
+
+export async function queuePage({ items, status, counts, account }) {
+  const tab = (v, label) => `<a class="btn${status === v ? ' primary' : ''}" href="/queue?status=${v}">${label}${counts[v] != null ? ` (${counts[v]})` : ''}</a>`;
+  const body = `<h1>Interventions</h1>
+<p class="lede">Everything the system cannot do on its own. Signed in as ${h(account?.name || 'operator')}.</p>
+<div class="row">${tab('open', 'Open')}${tab('done', 'Done')}${tab('dismissed', 'Dismissed')}${tab('all', 'All')}</div>
+<div class="cards">${items.length ? items.map(cardHtml).join('') : '<p class="note">Nothing waiting on you.</p>'}</div>${COPY_JS}`;
+  return layout({ title: 'Queue · gov.procurement', description: 'Human intervention queue.', path: '/queue', signedIn: account }, body);
+}
+
+export async function proposalPage({ p, s, account }) {
+  const body = `<p class="note"><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a> / proposal v${h(p.version)}</p>
+<h1>Proposal draft v${h(p.version)} <span class="pill">${h(p.status)}</span></h1>
+<p class="note">${h(p.body?.method === 'template' ? 'Template (no AI answer)' : `AI draft${p.provider ? ` via ${p.provider}` : ''}`)} · ${h(p.created_at.slice(0, 16).replace('T', ' '))} · <a href="/p/${h(p.id)}.md">Download .md</a></p>
+<div class="row"><button type="button" data-copy="pmd">Copy markdown</button></div>
+<textarea id="pmd" readonly style="width:100%;min-height:70vh;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:12px">${h(p.markdown)}</textarea>${COPY_JS}`;
+  return layout({ title: `Proposal: ${s.title}`, description: 'Proposal draft', path: `/p/${p.id}`, signedIn: account }, body);
+}
+
+export async function messagePage({ title, message, signedIn, status = 200 }) {
+  return { status, html: await layout({ title: `${title} · gov.procurement`, description: title, signedIn }, `<h1>${h(title)}</h1><p class="lede">${message}</p>`) };
+}
+
+export const MCP_TOOLS_DOC = [
+  ['search_solicitations', 'Open solicitations by keyword, level, source; best fit first.'],
+  ['get_solicitation', 'One solicitation with its documents (and fit, for operators).'],
+  ['list_sources', 'Datamart contract sources joined with what gov-contracts reads.'],
+  ['stats', 'Counts by status, source and level; last runs.'],
+  ['list_interventions', 'Operator: the human queue.'],
+  ['get_proposal', 'Operator: a proposal draft as markdown.'],
+  ['resolve_intervention', 'Operator: mark a card done or dismissed (records what a PERSON did).'],
+  ['draft_proposal', 'Operator: queue a (re)draft for a solicitation.'],
+  ['ingest_digest', 'Operator: add the solicitations listed in a forwarded bid digest.'],
+];
+
+export async function docsPage({ signedIn }) {
+  const body = `<h1>Docs</h1>
+<p class="lede">gov.procurement is the hosted @profullstack/gov-contracts (v${h(VERSION)}). It reads public bid sources, never writes to them, and never submits, registers, signs, prices or emails anyone.</p>
+<h2 id="pipeline">Pipeline</h2>
+<ol><li><b>Ingest</b> every 6 h: SAM.gov opportunities (federal), County of Los Angeles open solicitations; forwarded bid digests on demand. Where to look comes from Datamart's contracts registry (<code>contracts_sources</code>).</li>
+<li><b>Read</b>: the full notice, NAICS, set-aside, contacts, and the text of up to 3 public PDF attachments.</li>
+<li><b>Fit</b>: a keyword pre-filter, then a model (c0mpute first, OpenAI/Claude fallback) scores 0-100 against our capabilities and lists requirements, forms and registrations.</li>
+<li><b>Draft</b> (fit 60+): cover letter, technical approach, compliance matrix, forms checklist, pricing structure with every number blank.</li>
+<li><b>Queue</b>: register on the portal, set the price, sign/certify forms, review and submit by hand. 40-59 asks a person "worth a bid?".</li></ol>
+<h2 id="api">HTTP API</h2>
+<pre>GET  /api/v1/solicitations?q=&level=&source=&limit=&order=fit|due|new
+GET  /api/v1/solicitations/:id
+GET  /api/v1/sources
+GET  /api/v1/stats
+# operator (Authorization: Bearer &lt;OPERATOR_API_KEY&gt; or a signed-in operator)
+GET  /api/v1/interventions?status=open|done|dismissed|all
+POST /api/v1/interventions/:id        {"status":"done"|"dismissed"|"open","note":"..."}
+GET  /api/v1/proposals/:id            (?format=md)
+POST /api/v1/solicitations/:id/draft
+POST /api/v1/ingest/digest            {"text":"...forwarded digest body..."}
+POST /api/v1/run/:job                 ingest-sam | ingest-lacounty | work</pre>
+<h2 id="mcp">MCP</h2>
+<p>Streamable HTTP at <code>${h(SITE)}mcp</code>. Operator tools need the Bearer key on the connection.</p>
+<table><tbody>${MCP_TOOLS_DOC.map(([n, d]) => `<tr><td><code>${n}</code></td><td>${h(d)}</td></tr>`).join('')}</tbody></table>
+<h2 id="cli">CLI and TUI</h2>
+<pre>npx @profullstack/gov-contracts search software --level county
+gov-contracts show sam:&lt;id&gt;
+gov-contracts queue                 # needs GOV_CONTRACTS_KEY
+gov-contracts done &lt;card-id&gt; "confirmation 12345"
+gov-contracts digest &lt; digest.txt
+gov-contracts tui                   # work the queue in a terminal
+gov-contracts mcp                   # stdio MCP bridge to ${h(SITE)}mcp</pre>
+<h2 id="limits">Limits and payment</h2>
+<p>Free: 60 requests a minute per caller. Past that, a $1 day pass in USDC over CoinPay or x402. Operator calls are not metered.</p>`;
+  return layout({ title: 'Docs · gov.procurement', description: 'API, MCP, CLI and TUI for gov.procurement.', path: '/docs', signedIn }, body);
+}
+
+export const MANIFEST = {
+  name: 'gov.procurement',
+  short_name: 'gov.procurement',
+  description: 'Government contract opportunities, read and drafted; every submission stays a human step.',
+  start_url: '/queue',
+  scope: '/',
+  display: 'standalone',
+  background_color: '#0c0f14',
+  theme_color: '#0c0f14',
+  icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],
+};
+
+export const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0c0f14"/><path d="M32 10 54 20v4H10v-4zM14 27h6v18h-6zm11 0h6v18h-6zm11 0h6v18h-6zm11 0h6v18h-6zM10 48h44v6H10z" fill="#ffb547"/></svg>`;
+
+/** Network-first for pages (so the queue is never stale), cache fallback offline. */
+export const SW = `const C='gc-v${VERSION}';
+self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(C).then(c=>c.addAll(['/','/icon.svg','/manifest.webmanifest'])))});
+self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==C).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
+self.addEventListener('fetch',e=>{const r=e.request;if(r.method!=='GET'||new URL(r.url).origin!==location.origin)return;
+const p=new URL(r.url).pathname;const priv=/^\\/(api|queue|p|mcp|auth|signin|signout)(\\/|$)/.test(p);
+e.respondWith(fetch(r).then(res=>{if(res.ok&&!priv){const cp=res.clone();caches.open(C).then(c=>c.put(r,cp))}return res}).catch(()=>caches.match(r).then(m=>m||caches.match('/'))))});`;

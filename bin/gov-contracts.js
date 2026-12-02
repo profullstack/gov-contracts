@@ -1,0 +1,170 @@
+#!/usr/bin/env node
+/**
+ * gov-contracts CLI + TUI. Talks to the hosted API (GOV_CONTRACTS_API, default
+ * https://gov.procurement.pit.world). Operator commands need GOV_CONTRACTS_KEY.
+ * `serve` runs your own instance (API, MCP, PWA and the scheduled updater).
+ * Nothing here submits, registers, signs, prices or emails: `done` only
+ * records what a person did.
+ */
+import { createInterface } from 'node:readline/promises';
+import { readFileSync } from 'node:fs';
+
+const API = (process.env.GOV_CONTRACTS_API || 'https://gov.procurement.pit.world').replace(/\/$/, '');
+const KEY = process.env.GOV_CONTRACTS_KEY || '';
+const [, , cmd = 'help', ...args] = process.argv;
+
+const flags = {};
+const pos = [];
+for (let i = 0; i < args.length; i++) {
+  if (args[i].startsWith('--')) {
+    const k = args[i].slice(2);
+    flags[k] = args[i + 1] && !args[i + 1].startsWith('--') ? args[++i] : true;
+  } else pos.push(args[i]);
+}
+
+async function call(path, { method = 'GET', body, raw } = {}) {
+  const headers = { accept: 'application/json' };
+  if (KEY) headers.authorization = `Bearer ${KEY}`;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const r = await fetch(`${API}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (raw) return r.text();
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j?.error?.message || j?.error?.code || `HTTP ${r.status}`);
+  return j.data ?? j;
+}
+
+const out = (v) => (flags.json ? console.log(JSON.stringify(v, null, 2)) : null);
+const line = (s) => `${s.fit_score != null ? String(s.fit_score).padStart(3) + '  ' : ''}${String(s.due_at || '').slice(0, 10).padEnd(10)}  ${s.title.slice(0, 80)}\n${' '.repeat(s.fit_score != null ? 5 : 0)}${' '.repeat(12)}${s.agency || ''} · ${s.id}`;
+const stdin = async () => {
+  if (process.stdin.isTTY) return '';
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  return Buffer.concat(chunks).toString('utf8');
+};
+
+const HELP = `gov-contracts: government contract opportunities, read and drafted. Submitting stays human.
+
+  gov-contracts search [words] [--level federal|state|county|city] [--source sam|lacounty|digest] [--order fit|due|new] [--limit N]
+  gov-contracts show <id>              one solicitation (e.g. sam:<notice id>, lacounty:50629)
+  gov-contracts sources                where opportunities come from
+  gov-contracts stats
+operator (GOV_CONTRACTS_KEY):
+  gov-contracts queue [--status open|done|dismissed|all]
+  gov-contracts card <id>              one card, with the text to copy
+  gov-contracts done <id> [note]       record that YOU did it (confirmation number, UEI...)
+  gov-contracts dismiss <id> [note]
+  gov-contracts proposal <id>          markdown of a draft (proposal id or solicitation id)
+  gov-contracts draft <solicitation id>
+  gov-contracts digest [file]          add the bids listed in a forwarded digest (or stdin)
+  gov-contracts run ingest-sam|ingest-lacounty|work
+  gov-contracts tui                    work the queue in the terminal
+other:
+  gov-contracts mcp                    stdio MCP bridge to ${API}/mcp
+  gov-contracts serve                  run your own instance (PORT, DB_PATH, ...)
+  --json for machine output. GOV_CONTRACTS_API=${API}`;
+
+async function tui() {
+  if (!KEY) throw new Error('tui needs GOV_CONTRACTS_KEY (the operator key).');
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    for (;;) {
+      const items = await call('/api/v1/interventions?status=open');
+      console.log(`\n\x1b[1mgov.procurement queue\x1b[0m  ${items.length} open  (${API})\n`);
+      items.slice(0, 30).forEach((iv, i) => console.log(`${String(i + 1).padStart(2)}. [${iv.kind}] ${iv.title.slice(0, 90)}${iv.due_at ? `  due ${String(iv.due_at).slice(0, 10)}` : ''}`));
+      const a = (await rl.question('\nNumber to open, r = refresh, q = quit: ')).trim().toLowerCase();
+      if (a === 'q' || a === '') break;
+      if (a === 'r') continue;
+      const iv = items[Number(a) - 1];
+      if (!iv) continue;
+      const full = await call(`/api/v1/interventions/${iv.id}`);
+      console.log(`\n\x1b[1m${full.title}\x1b[0m\n${full.agency || ''}\n\n${full.body}\n${full.open_url ? `\nOpen: ${full.open_url}` : ''}`);
+      if (full.copy_text) console.log(`\n--- text to copy (${full.copy_text.length} chars) ---\n${full.copy_text.slice(0, 3000)}${full.copy_text.length > 3000 ? '\n[...] (gov-contracts card ' + full.id + ' for all of it)' : ''}`);
+      const act = (await rl.question('\nd = mark done, x = dismiss, enter = back: ')).trim().toLowerCase();
+      if (act === 'd' || act === 'x') {
+        const note = await rl.question('Note (confirmation number, UEI, reason): ');
+        await call(`/api/v1/interventions/${iv.id}`, { method: 'POST', body: { status: act === 'd' ? 'done' : 'dismissed', note } });
+        console.log('Recorded.');
+      }
+    }
+  } finally {
+    rl.close();
+  }
+}
+
+/** stdio <-> streamable HTTP: one JSON-RPC message per line. */
+async function mcpBridge() {
+  const rl = createInterface({ input: process.stdin });
+  for await (const l of rl) {
+    if (!l.trim()) continue;
+    let msg;
+    try { msg = JSON.parse(l); } catch { continue; }
+    try {
+      const r = await fetch(`${API}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...(KEY ? { authorization: `Bearer ${KEY}` } : {}) },
+        body: JSON.stringify(msg),
+      });
+      const t = await r.text();
+      if (msg.id === undefined) continue;
+      const data = t.startsWith('event:') || t.startsWith('data:') ? t.split('\n').filter((x) => x.startsWith('data:')).map((x) => x.slice(5).trim()).join('') : t;
+      process.stdout.write((data || JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: `HTTP ${r.status}` } })) + '\n');
+    } catch (e) {
+      if (msg.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: String(e.message || e) } }) + '\n');
+    }
+  }
+}
+
+const commands = {
+  async help() { console.log(HELP); },
+  async search() {
+    const p = new URLSearchParams();
+    if (pos.length) p.set('q', pos.join(' '));
+    for (const k of ['level', 'source', 'order', 'limit']) if (flags[k]) p.set(k, flags[k]);
+    const rows = await call(`/api/v1/solicitations?${p}`);
+    if (flags.json) return out(rows);
+    rows.forEach((s) => console.log(line(s)));
+    if (!rows.length) console.log('No open solicitations match.');
+  },
+  async show() {
+    const s = await call(`/api/v1/solicitations/${encodeURIComponent(pos[0] || '')}`);
+    if (flags.json) return out(s);
+    console.log(`${s.title}\n${s.agency || ''}\nNumber: ${s.number || 'n/a'}  Due: ${s.due_at || 'n/a'}  Level: ${s.level}\n${s.url || ''}\n\n${(s.description || '').slice(0, 2500)}`);
+    if (s.fit) console.log(`\nFit ${s.fit_score}/100 (${s.fit.verdict}): ${s.fit.summary}`);
+  },
+  async sources() {
+    const rows = await call('/api/v1/sources');
+    if (flags.json) return out(rows);
+    rows.forEach((r) => console.log(`${r.gov_contracts ? '●' : '○'} ${r.name}  [${r.level || ''}]  ${r.gov_contracts ? r.gov_contracts.ingest : 'link only'}\n  ${r.official_url || ''}`));
+  },
+  async stats() { console.log(JSON.stringify(await call('/api/v1/stats'), null, 2)); },
+  async queue() {
+    const rows = await call(`/api/v1/interventions?status=${flags.status || 'open'}`);
+    if (flags.json) return out(rows);
+    rows.forEach((iv) => console.log(`${iv.id}  [${iv.kind}] ${iv.title.slice(0, 90)}${iv.due_at ? `  due ${String(iv.due_at).slice(0, 10)}` : ''}`));
+    if (!rows.length) console.log('Nothing waiting.');
+  },
+  async card() {
+    const iv = await call(`/api/v1/interventions/${pos[0]}`);
+    if (flags.json) return out(iv);
+    console.log(`${iv.title}\n\n${iv.body}\n${iv.open_url ? `\nOpen: ${iv.open_url}\n` : ''}${iv.copy_text ? `\n${iv.copy_text}` : ''}`);
+  },
+  async done() { console.log(JSON.stringify(await call(`/api/v1/interventions/${pos[0]}`, { method: 'POST', body: { status: 'done', note: pos.slice(1).join(' ') } }), null, 2)); },
+  async dismiss() { console.log(JSON.stringify(await call(`/api/v1/interventions/${pos[0]}`, { method: 'POST', body: { status: 'dismissed', note: pos.slice(1).join(' ') } }), null, 2)); },
+  async proposal() { process.stdout.write(await call(`/api/v1/proposals/${encodeURIComponent(pos[0] || '')}?format=md`, { raw: true })); },
+  async draft() { console.log(JSON.stringify(await call(`/api/v1/solicitations/${encodeURIComponent(pos[0] || '')}/draft`, { method: 'POST' }), null, 2)); },
+  async digest() {
+    const text = pos[0] ? readFileSync(pos[0], 'utf8') : await stdin();
+    if (!text.trim()) throw new Error('Give a file or pipe the digest text on stdin.');
+    console.log(JSON.stringify(await call('/api/v1/ingest/digest', { method: 'POST', body: { text } }), null, 2));
+  },
+  async run() { console.log(JSON.stringify(await call(`/api/v1/run/${pos[0] || 'work'}`, { method: 'POST' }), null, 2)); },
+  tui,
+  mcp: mcpBridge,
+  async serve() { await import('../src/server.js'); },
+};
+
+const fn = commands[cmd] || commands.help;
+fn().catch((e) => {
+  console.error(`gov-contracts: ${e.message || e}`);
+  process.exit(1);
+});

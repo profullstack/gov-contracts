@@ -1,0 +1,117 @@
+/**
+ * MCP server (streamable HTTP, stateless). Public tools read solicitations and
+ * sources; operator tools (Bearer OPERATOR_API_KEY on the connection) work the
+ * queue. There is no tool that submits, registers, signs, prices or emails:
+ * resolve_intervention only RECORDS what a person did.
+ */
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { z } from 'zod';
+import { bearerIsOperator } from './auth.js';
+import { listSources } from './sources/index.js';
+import { publicSolicitation, startDraft } from './service.js';
+import { ingestDigest } from './pipeline.js';
+import {
+  documentsFor, getProposal, getSolicitation, latestProposal, listInterventions, resolveIntervention, searchSolicitations, stats,
+} from './store.js';
+import { VERSION } from './version.js';
+
+const text = (v) => ({ content: [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v, null, 2) }] });
+const fail = (msg) => ({ isError: true, content: [{ type: 'text', text: msg }] });
+const NEED_KEY = 'Operator tool: send the gov-contracts operator key as "Authorization: Bearer <key>" on the MCP connection.';
+
+export const TOOL_NAMES = [
+  'search_solicitations', 'get_solicitation', 'list_sources', 'stats',
+  'list_interventions', 'get_proposal', 'resolve_intervention', 'draft_proposal', 'ingest_digest',
+];
+
+export function buildMcpServer({ isOperator = false } = {}) {
+  const server = new McpServer(
+    { name: 'gov.procurement', version: VERSION },
+    {
+      instructions:
+        'gov.procurement finds government contract opportunities (SAM.gov, LA County, forwarded bid digests), reads the RFP, scores fit for Profullstack and drafts proposals. ' +
+        'It never submits a bid, registers a vendor account, signs or certifies, sets a price or contacts an agency: those are intervention cards a person works. ' +
+        'Typical loop: search_solicitations -> get_solicitation -> (operator) list_interventions -> get_proposal -> a person submits -> resolve_intervention to record it.',
+    },
+  );
+  const op = (fn) => async (args) => {
+    if (!isOperator) return fail(NEED_KEY);
+    try { return text(await fn(args)); } catch (e) { return fail(String(e?.message || e)); }
+  };
+  const pub = (fn) => async (args) => {
+    try { return text(await fn(args)); } catch (e) { return fail(String(e?.message || e)); }
+  };
+
+  server.registerTool('search_solicitations', {
+    description: 'Open government solicitations. Filter by keyword, level (federal|state|county|city) and source (sam|lacounty|digest). Ordered by fit (operators) or due date.',
+    inputSchema: {
+      q: z.string().optional(), level: z.enum(['federal', 'state', 'county', 'city']).optional(), source: z.enum(['sam', 'lacounty', 'digest']).optional(),
+      order: z.enum(['fit', 'due', 'new']).optional(), limit: z.number().int().min(1).max(100).optional(),
+    },
+    annotations: { readOnlyHint: true },
+  }, pub(({ q, level, source, order, limit }) => searchSolicitations({ q, level, source, order: order || (isOperator ? 'fit' : 'due'), limit: limit || 25 }).map((s) => publicSolicitation(s, isOperator))));
+
+  server.registerTool('get_solicitation', {
+    description: 'One solicitation by id (e.g. "sam:<notice id>", "lacounty:50629"), with the documents read for it.',
+    inputSchema: { id: z.string() },
+    annotations: { readOnlyHint: true },
+  }, pub(({ id }) => {
+    const s = getSolicitation(id);
+    if (!s) throw new Error('not found');
+    const p = isOperator ? latestProposal(id) : null;
+    return { ...publicSolicitation(s, isOperator), documents: documentsFor(id, { withText: false }), ...(p ? { proposal: { id: p.id, version: p.version, status: p.status } } : {}) };
+  }));
+
+  server.registerTool('list_sources', {
+    description: "Where contract opportunities come from: Datamart's contracts registry joined with the sources gov-contracts reads.",
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  }, pub(() => listSources()));
+
+  server.registerTool('stats', { description: 'Counts by status, source and level, and the last run of each job.', inputSchema: {}, annotations: { readOnlyHint: true } }, pub(() => stats()));
+
+  server.registerTool('list_interventions', {
+    description: 'Operator: the human intervention queue (cards a person must work).',
+    inputSchema: { status: z.enum(['open', 'done', 'dismissed', 'all']).optional(), kind: z.string().optional() },
+    annotations: { readOnlyHint: true },
+  }, op(({ status, kind }) => listInterventions({ status: status || 'open', kind }).map(({ copy_text, ...iv }) => ({ ...iv, has_copy_text: !!copy_text }))));
+
+  server.registerTool('get_proposal', {
+    description: 'Operator: a proposal draft (markdown) by proposal id, or the latest for a solicitation id.',
+    inputSchema: { id: z.string() },
+    annotations: { readOnlyHint: true },
+  }, op(({ id }) => {
+    const p = getProposal(id) || latestProposal(id);
+    if (!p) throw new Error('not found');
+    return { id: p.id, solicitation_id: p.solicitation_id, version: p.version, status: p.status, markdown: p.markdown };
+  }));
+
+  server.registerTool('resolve_intervention', {
+    description: 'Operator: record that a PERSON did (done) or skipped (dismissed) a card, with a note (confirmation number, UEI, reason). Does not perform the action.',
+    inputSchema: { id: z.string(), status: z.enum(['done', 'dismissed', 'open']), note: z.string().max(2000).optional() },
+  }, op(({ id, status, note }) => {
+    const r = resolveIntervention(id, { status, note, by: 'mcp operator key' });
+    if (!r) throw new Error('not found');
+    return r;
+  }));
+
+  server.registerTool('draft_proposal', {
+    description: 'Operator: (re)draft a proposal for a solicitation in the background; its cards appear in the queue when done.',
+    inputSchema: { id: z.string() },
+  }, op(({ id }) => startDraft(id)));
+
+  server.registerTool('ingest_digest', {
+    description: 'Operator: add every solicitation listed in a forwarded bid digest (plain text). Links in it are ignored.',
+    inputSchema: { text: z.string().max(200_000) },
+  }, op(({ text: body }) => ingestDigest(body)));
+
+  return server;
+}
+
+export async function handleMcp(request) {
+  const server = buildMcpServer({ isOperator: bearerIsOperator(request.headers.get('authorization')) });
+  const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  await server.connect(transport);
+  return transport.handleRequest(request);
+}
