@@ -232,8 +232,21 @@ const KIND_LABEL = {
   configure_source: 'Source setup',
 };
 
-export function cardHtml(iv) {
+/** Cards the one-click Submit does for you: agents draft, price, register, certify and submit. */
+const AGENT_KINDS = new Set(['submit_proposal', 'set_price', 'sign_or_certify', 'register_vendor', 'decide_bid']);
+
+/** Submit with agents, on a card: the price box, or where the running submission stands. */
+function agentSubmit(iv, sub) {
+  const live = sub && !['failed', 'cancelled'].includes(sub.status);
+  if (live) return `<a class="btn primary" href="/submissions/${h(sub.id)}">${h(SUB_LABEL[sub.status] || sub.status)}${sub.confirmation ? `: ${h(sub.confirmation)}` : ''}</a>`;
+  return `<form method="post" action="/s/${encodeURIComponent(iv.solicitation_id)}/submit" class="row" title="AI agents draft if needed, price it, register on the vendor portal, certify and submit on a c0mpute browser">
+<input type="text" name="price" inputmode="decimal" placeholder="Price (optional, USD)" aria-label="Price in USD" style="max-width:190px">
+<button class="primary">Automate: submit with agents</button>${sub ? `<a class="note" href="/submissions/${h(sub.id)}">last attempt: ${h(sub.status)}</a>` : ''}</form>`;
+}
+
+export function cardHtml(iv, sub = null) {
   const resolved = iv.status !== 'open';
+  const automate = !resolved && iv.solicitation_id && AGENT_KINDS.has(iv.kind) ? agentSubmit(iv, sub) : '';
   return `<article class="card" id="iv-${h(iv.id)}">
 <div class="eyebrow">${h(KIND_LABEL[iv.kind] || iv.kind)}${iv.due_at ? ` · due ${due(iv.due_at)}` : ''}${iv.fit_score != null ? ` · fit ${h(iv.fit_score)}` : ''}${resolved ? ` · ${h(iv.status)}` : ''}</div>
 <h3>${h(iv.title)}</h3>
@@ -244,8 +257,9 @@ ${iv.copy_text ? `<textarea readonly id="copy-${h(iv.id)}" aria-label="Text to c
 <div class="row">
 ${iv.copy_text ? `<button type="button" data-copy="copy-${h(iv.id)}">Copy</button>` : ''}
 ${iv.open_url ? `<a class="btn" href="${h(iv.open_url)}" target="_blank" rel="noopener">Open</a>` : ''}
-${iv.kind === 'decide_bid' && !resolved ? `<form method="post" action="/s/${encodeURIComponent(iv.solicitation_id)}/draft"><button class="primary">Draft it</button></form>` : ''}
+${iv.kind === 'decide_bid' && !resolved ? `<form method="post" action="/s/${encodeURIComponent(iv.solicitation_id)}/draft"><button>Draft it</button></form>` : ''}
 </div>
+${automate}
 ${resolved ? `<p class="note">${h(iv.status)} ${iv.resolved_at ? h(iv.resolved_at.slice(0, 16).replace('T', ' ')) : ''}${iv.note ? `: ${h(iv.note)}` : ''}</p>
 <form method="post" action="/queue/${h(iv.id)}"><input type="hidden" name="status" value="open"><button>Reopen</button></form>` : `<form method="post" action="/queue/${h(iv.id)}" class="row">
 <input type="text" name="note" placeholder="${iv.kind === 'submit_proposal' ? 'Confirmation number' : iv.kind === 'register_vendor' ? 'UEI / vendor number' : 'Note'}" aria-label="Note" style="flex:1;min-width:200px">
@@ -255,16 +269,16 @@ ${resolved ? `<p class="note">${h(iv.status)} ${iv.resolved_at ? h(iv.resolved_a
 
 const COPY_JS = `<script>document.addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(!b)return;const t=document.getElementById(b.dataset.copy);navigator.clipboard.writeText(t.value).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1500)})});</script>`;
 
-export async function queuePage({ items, status, counts, niche = 'in', hidden = 0, niches = [], profile, account }) {
+export async function queuePage({ items, status, counts, niche = 'in', hidden = 0, niches = [], profile, account, subs = {} }) {
   const qs = (o) => new URLSearchParams({ status, niche, ...o }).toString();
   const tab = (v, label) => `<a class="btn${status === v ? ' primary' : ''}" href="/queue?${qs({ status: v })}">${label}${counts[v] != null ? ` (${counts[v]})` : ''}</a>`;
   const chip = (v, label) => `<a class="pill${niche === v ? ' fit' : ''}" href="/queue?${qs({ niche: v })}">${h(label)}</a>`;
   const body = `<h1>Interventions</h1>
-<p class="lede">Everything the system cannot do on its own. Signed in as ${h(account?.name || 'operator')}.</p>
+<p class="lede">What is waiting on a decision. On any bid card, <b>Automate: submit with agents</b> hands the whole job to AI agents on a c0mpute browser: draft, price (or yours), vendor registration, certification, submission. Your click is the authorization; they hand you the live browser only for CAPTCHAs, ID checks and codes. Signed in as ${h(account?.name || 'operator')}. <a href="/submissions">Submissions</a></p>
 <div class="chips">${chip('in', 'Our niches')}${niches.slice(0, 10).map((n) => chip(n.niche, n.niche)).join('')}${chip('all', 'Everything')}</div>
 ${hidden > 0 ? `<p class="note">${h(hidden)} card${hidden === 1 ? '' : 's'} outside ${niche === 'in' ? 'our niches' : h(niche)} hidden. <a href="/queue?${qs({ niche: 'all' })}">Show everything</a> or <a href="/profile">change the niches</a> (read from ${h(profile?.domain || 'our site')}).</p>` : ''}
 <div class="row">${tab('open', 'Open')}${tab('done', 'Done')}${tab('dismissed', 'Dismissed')}${tab('all', 'All')}</div>
-<div class="cards">${items.length ? items.map(cardHtml).join('') : '<p class="note">Nothing waiting on you.</p>'}</div>${COPY_JS}`;
+<div class="cards">${items.length ? items.map((iv) => cardHtml(iv, subs[iv.solicitation_id] || null)).join('') : '<p class="note">Nothing waiting on you.</p>'}</div>${COPY_JS}`;
   return layout({ title: 'Queue · gov.procurement', description: 'Human intervention queue.', path: '/queue', signedIn: account }, body);
 }
 

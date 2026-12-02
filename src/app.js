@@ -246,7 +246,9 @@ app.get('/queue', (c) => {
   const counts = { open: 0, done: 0, dismissed: 0, all: all.length };
   for (const i of all) counts[i.status]++;
   const hidden = niche === 'all' ? 0 : listInterventions({ status, niche: 'all', limit: 500 }).length - (status === 'all' ? all.length : counts[status]);
-  return html(c, queuePage({ items: status === 'all' ? all : all.filter((i) => i.status === status), status, counts, niche, hidden, niches: nicheCounts(), profile: getProfile(), account: op }));
+  const items = status === 'all' ? all : all.filter((i) => i.status === status);
+  const subs = latestSubmissionsFor([...new Set(items.map((i) => i.solicitation_id).filter(Boolean))]);
+  return html(c, queuePage({ items, status, counts, niche, hidden, niches: nicheCounts(), profile: getProfile(), account: op, subs }));
 });
 
 app.post('/queue/:id', async (c) => {
