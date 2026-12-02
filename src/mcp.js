@@ -1,8 +1,8 @@
 /**
  * MCP server (streamable HTTP, stateless). Public tools read solicitations and
  * sources; operator tools (Bearer OPERATOR_API_KEY on the connection) work the
- * queue. There is no tool that submits, registers, signs, prices or emails:
- * resolve_intervention only RECORDS what a person did.
+ * queue. submit_bid is the operator's one click: AI agents on a c0mpute browser
+ * then price, register and submit. No tool emails anyone.
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -12,8 +12,9 @@ import { listSources } from './sources/index.js';
 import { publicSolicitation, startDraft } from './service.js';
 import { ingestDigest } from './pipeline.js';
 import { applyPages, buildProfile, crawlRunning, getProfile, rescreen, saveProfile, searchPages } from './profile.js';
+import { cancelSubmission, resumeSubmission, startSubmission } from './submit.js';
 import {
-  documentsFor, getProposal, getSolicitation, latestProposal, listInterventions, nicheCounts, resolveIntervention, searchSolicitations, stats,
+  documentsFor, getProposal, getSolicitation, getSubmission, latestProposal, listInterventions, nicheCounts, resolveIntervention, searchSolicitations, stats,
 } from './store.js';
 import { VERSION } from './version.js';
 
@@ -25,6 +26,7 @@ export const TOOL_NAMES = [
   'search_solicitations', 'get_solicitation', 'list_sources', 'stats',
   'list_interventions', 'get_proposal', 'resolve_intervention', 'draft_proposal', 'ingest_digest',
   'get_profile', 'search_profile_pages', 'crawl_profile', 'update_profile',
+  'submit_bid', 'get_submission', 'continue_submission', 'cancel_submission',
 ];
 
 export function buildMcpServer({ isOperator = false } = {}) {
@@ -33,8 +35,9 @@ export function buildMcpServer({ isOperator = false } = {}) {
     {
       instructions:
         'gov.procurement finds government contract opportunities (SAM.gov, LA County, forwarded bid digests), reads the RFP, scores fit for Profullstack and drafts proposals. ' +
-        'It never submits a bid, registers a vendor account, signs or certifies, sets a price or contacts an agency: those are intervention cards a person works. ' +
-        'Typical loop: search_solicitations -> get_solicitation -> (operator) list_interventions -> get_proposal -> a person submits -> resolve_intervention to record it.',
+        'Operators submit with one call: submit_bid starts AI agents on a c0mpute browser that price the bid, register on the vendor portal if needed and submit it. ' +
+        'When get_submission shows waiting_human, a person must act in the live browser (CAPTCHA, ID verification, a code), then continue_submission. ' +
+        'Typical loop: search_solicitations -> get_solicitation -> (operator) submit_bid -> get_submission until submitted.',
     },
   );
   const op = (fn) => async (args) => {
@@ -147,6 +150,34 @@ export function buildMcpServer({ isOperator = false } = {}) {
     const p = saveProfile({ ...cur, ...clean, source: cur.source?.startsWith('site:') && !cur.source.endsWith('+edited') ? `${cur.source}+edited` : cur.source });
     return { profile: p, screened: rescreen(p) };
   }));
+
+  server.registerTool('submit_bid', {
+    description: 'Operator: the one click. AI agents on a c0mpute browser draft (if needed), price (or use `price`), register on the vendor portal if we are not on it, and submit the bid. Runs in the background; poll get_submission.',
+    inputSchema: { id: z.string().describe('solicitation id'), price: z.number().positive().optional().describe('firm total in USD; omit to let the agent price it') },
+  }, op(({ id, price }) => {
+    const b = startSubmission(id, { by: 'mcp operator key', at: new Date().toISOString() }, { price });
+    return { id: b.id, status: b.status, page: `/submissions/${b.id}` };
+  }));
+
+  server.registerTool('get_submission', {
+    description: 'Operator: where a submission stands: status, price, the agent\'s recent steps, what a person must do if waiting_human, the confirmation number once submitted.',
+    inputSchema: { id: z.string() },
+  }, op(({ id }) => {
+    const b = getSubmission(id);
+    if (!b) throw new Error('not found');
+    const { shot, takeover_url, final_markdown, log, ...rest } = b;
+    return { ...rest, steps: log.slice(-25) };
+  }));
+
+  server.registerTool('continue_submission', {
+    description: 'Operator: after a person finished the step the agent asked for, let the agent carry on (note: anything it should know, like a code).',
+    inputSchema: { id: z.string(), note: z.string().max(1000).optional() },
+  }, op(({ id, note }) => resumeSubmission(id, note)?.status ?? 'not found'));
+
+  server.registerTool('cancel_submission', {
+    description: 'Operator: stop a running submission and release its browser.',
+    inputSchema: { id: z.string() },
+  }, op(({ id }) => cancelSubmission(id)?.status ?? 'not found'));
 
   return server;
 }

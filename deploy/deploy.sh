@@ -19,7 +19,9 @@
 # sealed by a deploy):
 #   c0mpute apps secrets set gov-contracts KEY=value ...
 # Needed: C0MPUTE_API_KEY, ANTHROPIC_API_KEY (fallback), OPERATOR_API_KEY,
-# OPERATOR_SUBS, COINPAY_OAUTH_CLIENT_ID/_SECRET, COINPAY_X402_KEY, CRAWL_PAY_TO.
+# OPERATOR_SUBS, COINPAY_OAUTH_CLIENT_ID/_SECRET, COINPAY_X402_KEY, CRAWL_PAY_TO,
+# and for one-click submit: C0MPUTE_ACCOUNT_KEY (c0k_ key labeled "gov-contracts
+# agent browser"), GOV_COMPANY, GOV_PORTAL_NEW_PASSWORD (GOV_PORTAL_LOGINS optional).
 set -eu
 cd "$(dirname "$0")/.."
 

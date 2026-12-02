@@ -39,7 +39,7 @@ test('public API: solicitations without fit or drafts; health; llms.txt; install
   const one = await (await app.request('/api/v1/solicitations/lacounty%3A50513')).json();
   assert.equal(one.data.proposal, undefined);
   assert.equal((await app.request('/health')).status, 200);
-  assert.match(await (await app.request('/llms.txt')).text(), /never does them/);
+  assert.match(await (await app.request('/llms.txt')).text(), /one click/i);
   const sh = await app.request('/install.sh');
   assert.match(sh.headers.get('content-type'), /shellscript/);
   assert.match((await app.request('/manifest.webmanifest')).headers.get('content-type'), /manifest/);
