@@ -6,21 +6,37 @@ import { SITE, me, mountAuth, operator } from './auth.js';
 import { aiStatus } from './ai.js';
 import { handleMcp, TOOL_NAMES } from './mcp.js';
 import {
-  ICON, MANIFEST, SW, docsPage, homePage, messagePage, profilePage, proposalPage, queuePage, solicitationPage, solicitationsPage,
+  ICON, MANIFEST, SW, docsPage, homePage, messagePage, profilePage, proposalPage, queuePage, solicitationPage, solicitationsPage, submissionPage, submissionsPage,
 } from './pages.js';
 import { applyPages, buildProfile, crawlRunning, getProfile, pagesFor, rescreen, saveProfile, searchPages } from './profile.js';
 import { NICHE_LIBRARY } from './niche.js';
+import { markdownToPdf } from './pdf.js';
+import { cancelSubmission, resumeSubmission, startSubmission } from './submit.js';
 import { getDaemon, ingestDigest, ingestSource, workTick } from './pipeline.js';
 import { publicSolicitation, startDraft } from './service.js';
 import { listSources } from './sources/index.js';
 import {
-  documentsFor, getIntervention, getProposal, getSolicitation, latestProposal, listInterventions, logRun, nicheCounts, openDb, resolveIntervention, searchSolicitations, stats,
+  documentsFor, failInterruptedSubmissions, getIntervention, getProposal, getSolicitation, getSubmission, latestProposal, latestSubmission, latestSubmissionsFor,
+  listInterventions, listRegistrations, listSubmissions, logRun, nicheCounts, openDb, resolveIntervention, searchSolicitations, stats,
 } from './store.js';
-import { HUMAN_ONLY } from './safety.js';
+import { HUMAN_ONLY, NEEDS_AUTHORIZATION } from './safety.js';
 import { VERSION } from './version.js';
 
 openDb();
+if (process.env.DB_PATH !== ':memory:') {
+  const n = failInterruptedSubmissions();
+  if (n) console.error(`${n} submission(s) were interrupted by a restart and marked failed`);
+}
 export const app = new Hono();
+
+/** The click: who authorized, when. */
+const authOf = (op) => ({ by: String(op.coinpay_sub || op.id), at: new Date().toISOString() });
+const priceOf = (v) => {
+  const n = Number(String(v ?? '').replace(/[$,\s]/g, ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+/** Never send the take-over link or secrets over the public JSON API; operators get the row minus the screenshot. */
+const subJson = (b) => (b ? { ...b, shot: b.shot ? true : false } : null);
 
 /** The caller behind the pit.world relay and the c0mpute gateway: first X-Forwarded-For hop. */
 function identify(request) {
@@ -93,7 +109,8 @@ const needOperatorPage = async (c) => {
 app.get('/', (c) => {
   const isOp = !!operator(c);
   const top = searchSolicitations({ order: isOp ? 'fit' : 'new', niche: 'in', limit: 12 }).map((s) => publicSolicitation(s, isOp));
-  return html(c, homePage({ stats: stats(), top, signedIn: me(c), isOperator: isOp, error: c.req.query('signin_error') }));
+  const subs = isOp ? latestSubmissionsFor(top.map((s) => s.id)) : {};
+  return html(c, homePage({ stats: stats(), top, subs, signedIn: me(c), isOperator: isOp, error: c.req.query('signin_error') }));
 });
 
 app.get('/solicitations', (c) => {
@@ -101,20 +118,73 @@ app.get('/solicitations', (c) => {
   const { q, level, source } = c.req.query();
   const niche = c.req.query('niche') ?? 'in';
   const rows = searchSolicitations({ q, level, source, niche, order: isOp ? 'fit' : 'due', limit: 200 }).map((s) => publicSolicitation(s, isOp));
-  return html(c, solicitationsPage({ rows, q, level, source, niche, niches: nicheCounts(), profile: getProfile(), signedIn: me(c), isOperator: isOp }));
+  const subs = isOp ? latestSubmissionsFor(rows.map((s) => s.id)) : {};
+  return html(c, solicitationsPage({ rows, q, level, source, niche, subs, niches: nicheCounts(), profile: getProfile(), signedIn: me(c), isOperator: isOp }));
 });
 
 app.get('/s/:id', async (c) => {
   const s = getSolicitation(c.req.param('id'));
   if (!s) { const m = await messagePage({ title: 'Not found', message: 'No such solicitation.', status: 404 }); return c.html(m.html, 404); }
   const isOp = !!operator(c);
-  return html(c, solicitationPage({ s: publicSolicitation(s, isOp), docs: documentsFor(s.id, { withText: false }), proposal: isOp ? latestProposal(s.id) : null, isOperator: isOp, signedIn: me(c) }));
+  return html(c, solicitationPage({ s: publicSolicitation(s, isOp), docs: documentsFor(s.id, { withText: false }), proposal: isOp ? latestProposal(s.id) : null, sub: isOp ? latestSubmission(s.id) : null, isOperator: isOp, signedIn: me(c) }));
 });
 
 app.post('/s/:id/draft', async (c) => {
   if (!operator(c)) return needOperatorPage(c);
   try { startDraft(c.req.param('id')); } catch { return c.redirect('/queue', 303); }
   return c.redirect(`/s/${encodeURIComponent(c.req.param('id'))}?drafting=1`, 303);
+});
+
+/* One click: agents price, register and submit on a c0mpute browser. */
+app.post('/s/:id/submit', async (c) => {
+  const op = operator(c);
+  if (!op) return needOperatorPage(c);
+  const form = await c.req.parseBody().catch(() => ({}));
+  try {
+    const b = startSubmission(c.req.param('id'), authOf(op), { price: priceOf(form.price) });
+    return c.redirect(`/submissions/${b.id}`, 303);
+  } catch (e) {
+    const m = await messagePage({ title: 'Not submitted', message: `${String(e.message).replace(/</g, '&lt;')}. <a href="/s/${encodeURIComponent(c.req.param('id'))}">Back</a>`, signedIn: me(c), status: 409 });
+    return c.html(m.html, 409);
+  }
+});
+
+app.get('/submissions', (c) => {
+  const op = operator(c);
+  if (!op) return needOperatorPage(c);
+  return html(c, submissionsPage({ items: listSubmissions({ limit: 100 }), account: op }));
+});
+
+app.get('/submissions/:id', async (c) => {
+  const op = operator(c);
+  if (!op) return needOperatorPage(c);
+  const raw = c.req.param('id');
+  const pdf = raw.endsWith('.pdf');
+  const b = getSubmission(pdf ? raw.slice(0, -4) : raw);
+  if (!b) { const m = await messagePage({ title: 'Not found', message: 'No such submission.', status: 404 }); return c.html(m.html, 404); }
+  const s = getSolicitation(b.solicitation_id);
+  if (pdf) {
+    if (!b.final_markdown) return c.text('No final proposal yet.', 404);
+    return c.body(markdownToPdf(b.final_markdown, { title: `Proposal: ${s.title}` }), 200, {
+      'content-type': 'application/pdf',
+      'content-disposition': `inline; filename="proposal-${String(s.number || s.id).replace(/[^\w.-]+/g, '-')}.pdf"`,
+      'cache-control': 'no-store',
+    });
+  }
+  return html(c, submissionPage({ b, s, account: op }));
+});
+
+app.post('/submissions/:id/continue', async (c) => {
+  if (!operator(c)) return needOperatorPage(c);
+  const form = await c.req.parseBody().catch(() => ({}));
+  resumeSubmission(c.req.param('id'), String(form.note || ''));
+  return c.redirect(`/submissions/${encodeURIComponent(c.req.param('id'))}`, 303);
+});
+
+app.post('/submissions/:id/cancel', (c) => {
+  if (!operator(c)) return needOperatorPage(c);
+  cancelSubmission(c.req.param('id'));
+  return c.redirect(`/submissions/${encodeURIComponent(c.req.param('id'))}`, 303);
 });
 
 app.get('/queue', (c) => {
@@ -239,7 +309,7 @@ app.put('/api/v1/profile', async (c) => {
 });
 app.get('/api/v1/sources', async (c) => json(c, { data: await listSources() }));
 app.get('/api/v1/stats', (c) => json(c, { data: stats() }));
-app.get('/api/v1/rules', (c) => json(c, { data: { human_only: HUMAN_ONLY } }));
+app.get('/api/v1/rules', (c) => json(c, { data: { needs_operator_click: NEEDS_AUTHORIZATION, human_only: HUMAN_ONLY } }));
 
 app.get('/api/v1/interventions', (c) => {
   if (!operator(c)) return needOp(c);
@@ -271,6 +341,36 @@ app.get('/api/v1/proposals/:id', (c) => {
 app.post('/api/v1/solicitations/:id/draft', (c) => {
   if (!operator(c)) return needOp(c);
   try { return json(c, { data: startDraft(c.req.param('id')) }, 202); } catch { return json(c, { error: { code: 'not_found' } }, 404); }
+});
+app.post('/api/v1/solicitations/:id/submit', async (c) => {
+  const op = operator(c);
+  if (!op) return needOp(c);
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    return json(c, { data: subJson(startSubmission(c.req.param('id'), authOf(op), { price: priceOf(body.price) })) }, 202);
+  } catch (e) {
+    return json(c, { error: { code: e.code || 'bad_request', message: e.message } }, e.code === 'not_found' ? 404 : 409);
+  }
+});
+app.get('/api/v1/submissions', (c) => {
+  if (!operator(c)) return needOp(c);
+  return json(c, { data: listSubmissions({ limit: c.req.query('limit') || 50 }), registrations: listRegistrations() });
+});
+app.get('/api/v1/submissions/:id', (c) => {
+  if (!operator(c)) return needOp(c);
+  const b = getSubmission(c.req.param('id'));
+  return b ? json(c, { data: subJson(b) }) : json(c, { error: { code: 'not_found' } }, 404);
+});
+app.post('/api/v1/submissions/:id/continue', async (c) => {
+  if (!operator(c)) return needOp(c);
+  const body = await c.req.json().catch(() => ({}));
+  const b = resumeSubmission(c.req.param('id'), body.note);
+  return b ? json(c, { data: subJson(b) }) : json(c, { error: { code: 'not_found' } }, 404);
+});
+app.post('/api/v1/submissions/:id/cancel', (c) => {
+  if (!operator(c)) return needOp(c);
+  const b = cancelSubmission(c.req.param('id'));
+  return b ? json(c, { data: subJson(b) }) : json(c, { error: { code: 'not_found' } }, 404);
 });
 app.post('/api/v1/ingest/digest', async (c) => {
   if (!operator(c)) return needOp(c);
@@ -312,11 +412,11 @@ app.get('/health', (c) => c.json({ ok: true, version: VERSION }));
 app.get('/manifest.webmanifest', (c) => c.body(JSON.stringify(MANIFEST), 200, { 'content-type': 'application/manifest+json' }));
 app.get('/sw.js', (c) => c.body(SW, 200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' }));
 app.get('/icon.svg', (c) => c.body(ICON, 200, { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=86400' }));
-app.get('/robots.txt', (c) => c.text('User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /queue\nDisallow: /p/\n'));
+app.get('/robots.txt', (c) => c.text('User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /queue\nDisallow: /p/\nDisallow: /submissions\n'));
 app.get('/.well-known/openwebring.json', (c) => c.json(descriptor({ site: SITE, name: 'gov.procurement', madeBy: 'both' })));
 app.get('/llms.txt', (c) => c.text(`# gov.procurement
 
-> Government contract opportunities (SAM.gov, County of Los Angeles, forwarded bid digests), read and scored for fit, with proposal drafts. Every submission, registration, signature, price and agency contact is a human step; the system never does them.
+> Government contract opportunities (SAM.gov, County of Los Angeles, forwarded bid digests), read and scored for fit, with proposal drafts. An operator's one click has AI agents on a c0mpute browser price, register and submit a bid; CAPTCHAs, ID verification and codes stay with a person.
 
 - API: ${SITE}api/v1/solicitations, ${SITE}api/v1/sources, ${SITE}api/v1/stats
 - MCP: ${SITE}mcp (tools: ${TOOL_NAMES.join(', ')})

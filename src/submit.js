@@ -1,0 +1,312 @@
+/**
+ * One-click submit. An operator clicks Submit on a solicitation; from there AI
+ * agents do the rest on a c0mpute browser (DIP 0041):
+ *
+ *   draft (if none) -> price -> final text + PDF -> rent a browser ->
+ *   register on each vendor portal we are not on yet -> submit the bid ->
+ *   record the confirmation, close the queue cards, stop the browser.
+ *
+ * When a page needs a person (CAPTCHA, Login.gov ID proofing, an emailed code),
+ * the run pauses as `waiting_human` with a take-over link to the same live
+ * browser; "Continue" on the card resumes the agent where it stopped.
+ */
+import { z } from 'zod';
+import { makeAi } from './ai.js';
+import { runAgent } from './agent.js';
+import { browserConfigured, connect, rentBrowser, stopBrowser } from './cbrowser.js';
+import { PROFILE } from './fit.js';
+import { markdownToPdf } from './pdf.js';
+import { draftOne } from './pipeline.js';
+import { vendorPortals } from './propose.js';
+import { DRAFT_BANNER, assertAuthorized } from './safety.js';
+import {
+  createSubmission, documentsFor, getRegistration, getSolicitation, getSubmission, latestProposal, latestSubmission, listInterventions,
+  logSubmission, queueIntervention, resolveIntervention, setProposalStatus, setRegistration, setSubmission,
+} from './store.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ACTIVE = ['queued', 'drafting', 'pricing', 'browser', 'registering', 'submitting', 'waiting_human'];
+const running = new Map(); // submission id -> promise
+
+/* ------------------------------------------------------------------ profile -- */
+
+/** Fields a model must never see; they are typed into pages as {{company.<key>}}. */
+export const SENSITIVE = ['ein', 'tin', 'ssn', 'dob', 'bank_routing', 'bank_account', 'bank_name', 'duns', 'street', 'zip', 'phone'];
+
+/**
+ * The company as the agents present it, from GOV_COMPANY (JSON) over defaults.
+ * Returns { profile } safe for a prompt, { secrets } for typing and { raw } for
+ * the submitted document (never a prompt).
+ */
+export function companyProfile(env = process.env) {
+  let c = {};
+  try { c = JSON.parse(env.GOV_COMPANY || '{}'); } catch { /* bad JSON: defaults */ }
+  const base = { legal_name: PROFILE.company, naics: PROFILE.naics, capabilities: PROFILE.summary, small_business: true, ...c };
+  const profile = {};
+  const secrets = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (SENSITIVE.includes(k)) { secrets[`company.${k}`] = String(v); profile[k] = `{{company.${k}}}`; } else profile[k] = v;
+  }
+  return { profile, secrets, raw: base };
+}
+
+/** Portal logins from GOV_PORTAL_LOGINS: {"sam.gov": {"username","password"}, "*": {...}}. */
+export function portalSecrets(key, env = process.env) {
+  let all = {};
+  try { all = JSON.parse(env.GOV_PORTAL_LOGINS || '{}'); } catch { /* none */ }
+  const l = all[key] || all['*'] || {};
+  const s = {};
+  if (l.username) s['portal.username'] = String(l.username);
+  if (l.password) s['portal.password'] = String(l.password);
+  if (env.GOV_PORTAL_NEW_PASSWORD) s['portal.new_password'] = String(env.GOV_PORTAL_NEW_PASSWORD);
+  return s;
+}
+
+/* -------------------------------------------------------------------- price -- */
+
+export const PriceSchema = z.object({
+  lines: z.array(z.object({ item: z.string(), unit: z.string().default('lot'), qty: z.number().default(1), unit_price: z.number(), total: z.number() })).default([]),
+  total: z.number(),
+  basis: z.string().default(''),
+});
+
+/** A firm price from the pricing structure and our rate (GOV_RATE_USD_HOUR, default $150). */
+export async function priceProposal(sol, proposal, { ai, env = process.env } = {}) {
+  const rate = Number(env.GOV_RATE_USD_HOUR || 150);
+  const structure = proposal.body?.pricing_structure?.length ? proposal.body.pricing_structure : [{ item: 'Total firm-fixed price', unit: 'lot' }];
+  if (ai) {
+    try {
+      const r = await ai.generateObject({
+        system: `You price government bids for ${PROFILE.company}, a small software/security/automation firm. Blended labor rate: $${rate}/hour. Estimate hours honestly from the scope, then price each line. Be competitive but never below cost. Answer with JSON only.`,
+        user: `Solicitation: ${sol.title} (${sol.agency || ''}), due ${sol.due_at || 'n/a'}.\nScope:\n${String(sol.description || '').slice(0, 3000)}\n\nOur approach:\n${String(proposal.body?.technical_approach || '').slice(0, 2500)}\n\nSchedule: ${String(proposal.body?.schedule || '').slice(0, 800)}\n\nPrice these lines: ${JSON.stringify(structure)}\nReturn lines (item, unit, qty, unit_price, total), the grand total and a one-paragraph basis (hours by phase).`,
+        schema: PriceSchema,
+        jsonSchema: z.toJSONSchema(PriceSchema),
+        name: 'bid_price',
+        feature: 'gov-contracts:price',
+        maxTokens: 1200,
+        temperature: 0.2,
+      });
+      const p = r.object;
+      const sum = p.lines.reduce((a, l) => a + (Number(l.total) || 0), 0);
+      if (p.total > 0) return { ...p, total: Math.round(sum > 0 ? sum : p.total), set_by: `ai:${r.provider}`, rate };
+    } catch (e) {
+      console.error('price failed', sol.id, String(e?.message || e).slice(0, 200));
+    }
+  }
+  const hours = Number(env.GOV_DEFAULT_HOURS || 160);
+  return { lines: [{ item: structure[0].item, unit: structure[0].unit || 'lot', qty: 1, unit_price: hours * rate, total: hours * rate }], total: hours * rate, basis: `${hours} hours at $${rate}/hour (default estimate; no model answer).`, set_by: 'default', rate };
+}
+
+/* -------------------------------------------------------------- final text -- */
+
+const money = (n) => `$${Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+
+/** The submitted text: no draft banner, placeholders resolved or removed, prices filled in. */
+export function finalMarkdown(sol, proposal, price, profile) {
+  let md = String(proposal.markdown || '')
+    .split('\n').filter((l) => !l.includes(DRAFT_BANNER) && !/^>\s*DRAFT/.test(l)).join('\n')
+    .replace(/^# Proposal draft: /m, '# Proposal: ')
+    .replace(/\[TO (?:CONFIRM|WRITE)[^\]]*\]/g, '')
+    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  const table = `## Price\n\n| Item | Unit | Qty | Unit price | Total |\n|---|---|---|---|---|\n${price.lines.map((l) => `| ${l.item} | ${l.unit} | ${l.qty} | ${money(l.unit_price)} | ${money(l.total)} |`).join('\n')}\n| **Total firm-fixed price** | | | | **${money(price.total)}** |\n\n${price.basis}`;
+  const at = md.search(/^## (Pricing|Price)\b.*$/m);
+  if (at >= 0) {
+    const rest = md.slice(at + 3);
+    const next = rest.search(/^## /m);
+    md = `${md.slice(0, at)}${table}\n\n${next >= 0 ? rest.slice(next) : ''}`;
+  } else md = `${md.trim()}\n\n${table}\n`;
+  const addr = profile.address || [profile.street, [profile.city, [profile.state, profile.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ')].filter((x) => x && !String(x).includes('{{')).join(', ');
+  const who = [profile.legal_name, addr, profile.contact_name && `${profile.contact_name}${profile.contact_title ? `, ${profile.contact_title}` : ''}`, profile.contact_email, profile.phone, profile.uei && `UEI ${profile.uei}`]
+    .filter((x) => x && !String(x).startsWith('{{')).join('\n');
+  return `${md.trim()}\n\n## Submitted by\n\n${who}\n\nSolicitation ${sol.number || sol.id}, ${sol.agency || ''}.\n`;
+}
+
+/* --------------------------------------------------------------------- run -- */
+
+/**
+ * Start a submission. `auth` = { by: operator id/sub, at: ISO time }: the click.
+ * Returns the submission row; the work runs in the background.
+ */
+export function startSubmission(solicitationId, auth, { price = null } = {}) {
+  assertAuthorized('submit_proposal', auth);
+  const sol = getSolicitation(solicitationId);
+  if (!sol) throw Object.assign(new Error('no such solicitation'), { code: 'not_found' });
+  const prev = latestSubmission(solicitationId);
+  if (prev && ACTIVE.includes(prev.status) && running.has(prev.id)) return prev;
+  if (prev?.status === 'submitted') throw Object.assign(new Error(`already submitted (confirmation ${prev.confirmation || 'recorded'})`), { code: 'already_submitted' });
+  const manual = Number(price) > 0 ? { total: Number(price), lines: [{ item: 'Total firm-fixed price', unit: 'lot', qty: 1, unit_price: Number(price), total: Number(price) }], basis: 'Price set by the operator.', set_by: 'operator' } : null;
+  const sub = createSubmission({ solicitation_id: solicitationId, authorized_by: auth.by, price: manual });
+  const p = runSubmission(sub.id).catch((e) => {
+    setSubmission(sub.id, { status: 'failed', error: String(e?.message || e).slice(0, 500) });
+    logSubmission(sub.id, { stage: 'error', result: String(e?.message || e).slice(0, 300) });
+  }).finally(() => running.delete(sub.id));
+  running.set(sub.id, p);
+  return getSubmission(sub.id);
+}
+
+export const isRunning = (id) => running.has(id);
+
+/** A person finished the step the agent asked for (or typed an answer). */
+export function resumeSubmission(id, reply = '') {
+  const s = getSubmission(id);
+  if (!s || s.status !== 'waiting_human') return s;
+  return setSubmission(id, { human_reply: String(reply || 'done').slice(0, 1000), status: 'submitting' });
+}
+
+export function cancelSubmission(id) {
+  const s = getSubmission(id);
+  if (!s || !ACTIVE.includes(s.status)) return s;
+  return setSubmission(id, { status: 'cancelled', error: 'cancelled by an operator' });
+}
+
+/** Wait for resumeSubmission/cancelSubmission (polls the row; survives nothing else). */
+async function waitForHuman(id, reason, url, { maxMs } = {}) {
+  const sol = getSolicitation(getSubmission(id).solicitation_id);
+  const prevStatus = getSubmission(id).status;
+  setSubmission(id, { status: 'waiting_human', human_reason: reason, human_reply: null });
+  const sub = getSubmission(id);
+  const card = queueIntervention({
+    key: `browser_handoff:${id}:${Date.now()}`,
+    kind: 'browser_handoff',
+    solicitation_id: sol.id,
+    title: `The agent needs you in the browser: ${sol.title}`,
+    body: `${reason}\n\nPage: ${url}\n\n1. Open (takes over the agent's live c0mpute browser).\n2. Do the step.\n3. Continue on the submission page (/submissions/${id}); add a note if the agent needs to know something (a code, an answer).`,
+    open_url: sub.takeover_url,
+    priority: 95,
+    due_at: sol.due_at,
+  });
+  const end = Date.now() + (maxMs ?? Number(process.env.HANDOFF_WAIT_MS || 45 * 60_000));
+  while (Date.now() < end) {
+    await sleep(4000);
+    const s = getSubmission(id);
+    if (s.status === 'cancelled') throw new Error('cancelled by an operator');
+    if (s.status !== 'waiting_human') {
+      resolveIntervention(card.id, { status: 'done', note: s.human_reply || 'continued', by: s.authorized_by });
+      setSubmission(id, { status: prevStatus === 'waiting_human' ? 'submitting' : prevStatus, human_reason: null });
+      return s.human_reply || 'done';
+    }
+  }
+  resolveIntervention(card.id, { status: 'dismissed', note: 'timed out', by: 'agent' });
+  throw new Error(`nobody finished "${reason}" in time; click Submit again when ready`);
+}
+
+export async function runSubmission(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEOUT_MS: process.env.AGENT_C0MPUTE_TIMEOUT_MS || '20000' }) } = {}) {
+  const log = (stage, result, extra = {}) => logSubmission(id, { stage, result, ...extra });
+  const stage = (status) => setSubmission(id, { status });
+  const cancelled = () => getSubmission(id)?.status === 'cancelled';
+  let sub = getSubmission(id);
+  const sol = getSolicitation(sub.solicitation_id);
+  if (!ai) throw new Error('no AI provider configured (C0MPUTE_API_KEY or ANTHROPIC_API_KEY)');
+  if (!browserConfigured()) throw new Error('C0MPUTE_ACCOUNT_KEY is not set, so no c0mpute browser can be rented');
+
+  // 1. A proposal.
+  let proposal = latestProposal(sol.id);
+  if (!proposal) {
+    stage('drafting');
+    log('draft', 'no proposal yet: drafting');
+    await draftOne(sol, { ai: makeAi() });
+    proposal = latestProposal(sol.id);
+    if (!proposal) throw new Error('drafting produced no proposal');
+  }
+  setSubmission(id, { proposal_id: proposal.id });
+  if (cancelled()) return;
+
+  // 2. Price.
+  let price = sub.price;
+  if (!price) {
+    stage('pricing');
+    price = await priceProposal(sol, proposal, { ai: makeAi() });
+    setSubmission(id, { price });
+  }
+  log('price', `${money(price.total)} (${price.set_by})`);
+
+  // 3. The text and PDF that go out.
+  const { profile, secrets: companySecrets, raw: company } = companyProfile();
+  // The document carries the real contact block (minus tax and bank numbers); prompts get `profile`.
+  const md = finalMarkdown(sol, proposal, price, Object.fromEntries(Object.entries(company).filter(([k]) => !['ein', 'tin', 'ssn', 'dob', 'bank_routing', 'bank_account', 'bank_name'].includes(k))));
+  setSubmission(id, { final_markdown: md });
+  const slug = String(sol.number || sol.id).replace(/[^\w.-]+/g, '-').slice(0, 60);
+  const files = {
+    proposal_pdf: { name: `${(profile.legal_name || 'proposal').replace(/[^\w]+/g, '-')}-proposal-${slug}.pdf`, mime: 'application/pdf', base64: markdownToPdf(md, { title: `Proposal: ${sol.title}` }).toString('base64') },
+    proposal_txt: { name: `proposal-${slug}.txt`, mime: 'text/plain', base64: Buffer.from(md).toString('base64') },
+  };
+  if (cancelled()) return;
+
+  // 4. A c0mpute browser.
+  stage('browser');
+  const rental = await rentBrowser({ minutes: Number(process.env.SUBMIT_BROWSER_MINUTES || 180) });
+  setSubmission(id, { rental_id: rental.id, watch_url: rental.browser.view_link, takeover_url: rental.browser.link });
+  log('browser', `c0mpute browser ${rental.id} running`);
+  let page;
+  try {
+    page = await connect(rental);
+    const hooks = {
+      onStep: (s) => log(getSubmission(id).status, s.result, { action: s.action, i: s.i, url: s.url, thought: s.thought, model: s.model }),
+      onHuman: (reason, url) => waitForHuman(id, reason, url),
+    };
+
+    // 5. Vendor registration where we are not registered yet.
+    for (const portal of vendorPortals(sol)) {
+      if (cancelled()) return;
+      if (portal.key.startsWith('buyer:') || !portal.url) continue; // done inside the submit step
+      const reg = getRegistration(portal.key);
+      if (reg && ['registered', 'pending'].includes(reg.status)) { log('register', `${portal.name}: already ${reg.status}${reg.vendor_id ? ` (${reg.vendor_id})` : ''}`); continue; }
+      stage('registering');
+      log('register', `registering on ${portal.name}`);
+      const r = await runAgent({
+        page, ai, startUrl: portal.url, profile, files,
+        secrets: { ...companySecrets, ...portalSecrets(portal.key) },
+        goal: `Register ${profile.legal_name} as a vendor on ${portal.name}. Guidance: ${portal.steps.join(' ')} If an account already exists, sign in with {{portal.username}} / {{portal.password}}; when creating one use the contact email and {{portal.new_password}}. Finish when the registration is submitted or active and you can read the vendor number / UEI / supplier ID (put it in confirmation). Registrations that take days to activate count as done once submitted.`,
+        hooks,
+      });
+      if (!r.ok) throw new Error(`registration on ${portal.name} failed: ${r.reason}`);
+      setRegistration(portal.key, { status: /pending|review|activat|business days/i.test(r.note || '') ? 'pending' : 'registered', vendor_id: r.confirmation, note: r.note, submission_id: id });
+      const card = listInterventions({ status: 'open', kind: 'register_vendor' }).find((i) => i.key === `register_vendor:${portal.key}`);
+      if (card) resolveIntervention(card.id, { status: 'done', note: `Registered by agents${r.confirmation ? `: ${r.confirmation}` : ''}`, by: sub.authorized_by });
+    }
+    if (cancelled()) return;
+
+    // 6. Submit.
+    stage('submitting');
+    const portal = vendorPortals(sol)[0];
+    const docs = documentsFor(sol.id, { withText: false }).map((d) => d.url).filter(Boolean).slice(0, 5);
+    const r = await runAgent({
+      page, ai, startUrl: sol.url || portal?.url, profile, files,
+      secrets: { ...companySecrets, ...portalSecrets(portal?.key || '*') },
+      goal: `Submit ${profile.legal_name}'s bid for "${sol.title}" (solicitation ${sol.number || 'n/a'}, ${sol.agency || 'the buyer'}, due ${sol.due_at || 'n/a'}). Follow the buyer's submission instructions on the solicitation page. If the buyer uses a portal (PlanetBids, OpenGov, Bonfire, BidNet, Periscope, the county/state portal), sign in or register there (username {{portal.username}}, password {{portal.password}}, new accounts {{portal.new_password}}) and submit electronically: upload proposal_pdf as the proposal/technical response, enter the total price ${price.total} (USD) wherever a bid amount is asked, acknowledge addenda, and accept the standard terms and certifications. Answer questionnaire items from the profile only. If submission is ONLY by email, mail or hand delivery, stop with fail and say how it must be sent and to whom. Documents: ${docs.join(' ') || 'none'}. Finish with done and the confirmation or tracking number.`,
+      hooks,
+    });
+    setSubmission(id, { shot: r.shot || null });
+    if (!r.ok) {
+      const byEmail = /e-?mail|mail|hand deliver|in person/i.test(r.reason || '');
+      if (byEmail) {
+        queueIntervention({
+          key: `send_by_email:${sol.id}`,
+          kind: 'submit_proposal',
+          solicitation_id: sol.id,
+          proposal_id: proposal.id,
+          title: `Send by email (portal not used): ${sol.title}`,
+          body: `The agent found that this bid is not submitted through a portal:\n\n${r.reason}\n\nThe final proposal (priced ${money(price.total)}) is below and as a PDF on the submission page (/submissions/${id}). Send it as instructed, then mark done with the time sent.`,
+          open_url: sol.url,
+          copy_text: md,
+          priority: 99,
+          due_at: sol.due_at,
+        });
+      }
+      throw new Error(r.reason || 'the agent could not submit');
+    }
+
+    // 7. Record it.
+    setSubmission(id, { status: 'submitted', confirmation: r.confirmation || '(see screenshot)', human_reason: null });
+    setProposalStatus(proposal.id, 'submitted');
+    log('submitted', `confirmation ${r.confirmation || 'n/a'}: ${r.note || ''}`.slice(0, 300));
+    for (const kind of ['submit_proposal', 'set_price', 'sign_or_certify']) {
+      const card = listInterventions({ status: 'open', kind }).find((i) => i.solicitation_id === sol.id);
+      if (card) resolveIntervention(card.id, { status: 'done', note: `Submitted by agents on the operator's click. Confirmation ${r.confirmation || 'n/a'}, price ${money(price.total)}.`, by: sub.authorized_by });
+    }
+    return getSubmission(id);
+  } finally {
+    page?.close();
+    await stopBrowser(rental.id).catch((e) => console.error('stop browser', rental.id, e.message));
+  }
+}

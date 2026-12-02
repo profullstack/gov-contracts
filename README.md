@@ -1,19 +1,33 @@
 # @profullstack/gov-contracts
 
-Find government contract opportunities, read the RFP, score the fit, draft the proposal, and queue every step that needs a person. Hosted at **gov.procurement** (Moshpit name; clearnet relay `https://gov.procurement.pit.world`).
+Find government contract opportunities, read the RFP, score the fit, draft the proposal, and submit it in one click: AI agents on a c0mpute browser price it, register on the vendor portal and submit. Hosted at **gov.procurement** (Moshpit name; clearnet relay `https://gov.procurement.pit.world`).
 
 ```
 our website -> spider (c0mpute crawl.fetch) -> index (FTS5) -> AI names our niches   (weekly, /profile)
                                                                      |
-ingest  ->  niche filter  ->  read the RFP  ->  score the fit  ->  draft a proposal  ->  human queue
-(6 h)       out-of-niche      notice + PDFs      c0mpute AI          letter, approach,      price it, sign forms,
-            bids stop here                       (OpenAI/Claude      compliance, forms,     register on the portal,
-                                                  fallback)          pricing structure      review and SUBMIT BY HAND
+ingest  ->  niche filter  ->  read the RFP  ->  score the fit  ->  draft a proposal  ->  [Submit] one click
+(6 h)       out-of-niche      notice + PDFs      c0mpute AI          letter, approach,      price, final PDF, rent a
+            bids stop here                       (OpenAI/Claude      compliance, forms,     c0mpute browser, register
+                                                  fallback)          pricing structure      on the portal, submit,
+                                                                                            record the confirmation
 ```
 
-## The hard line
+## One-click submit
 
-The system **never** submits a proposal, registers a vendor account, signs or certifies anything, sets a price, or contacts an agency. Those are legal and business commitments, so each one is an intervention card a person works and marks done (with the confirmation number, UEI, vendor number...). There is no mail transport, portal login or form posting in this package, and `test/safety.test.js` keeps it that way. Source adapters only `GET`, from a fixed list of read-only hosts, politely (robots.txt, one request at a time per host, 2 s apart, 429 hold-back).
+An operator clicks **Submit** on `/solicitations` or `/s/:id` (or `POST /api/v1/solicitations/:id/submit`, MCP `submit_bid`, CLI `gov-contracts submit <id>`). The click is the authorization, recorded on the submission with who and when. Then, in the background:
+
+1. **Draft** the proposal if there is none.
+2. **Price** it: the model prices the draft's pricing structure at `GOV_RATE_USD_HOUR` (default $150/h), or the operator types a price next to the button.
+3. **Final text + PDF**: the draft banner and `[TO CONFIRM]` placeholders come out, the price table and contact block go in.
+4. **Rent a c0mpute browser** (DIP 0041: a real TronBrowser on a c0mpute node, `POST c0mpute.com/api/v1/rentals {kind: "browser"}`, driven over CDP through the gateway's `/browse/v1/ws`).
+5. **Register** on each vendor portal we are not on yet (SAM.gov, LA County WebVen, Cal eProcure), then **submit** on the solicitation's own page or portal: sign in or sign up, upload the PDF, enter the price, acknowledge addenda, accept the standard certifications, read back the confirmation number.
+6. **Record it**: submission `submitted` with the confirmation, proposal `submitted`, the queue cards closed, the browser stopped.
+
+`/submissions/:id` shows it live: status, every agent step, a **Watch live** link (c0mpute.com/browse, watch only) and **Take over**. When a page needs a person (CAPTCHA, Login.gov identity proofing, a 2FA or emailed code, a wet signature, a fee), the run pauses as `waiting_human`, a card lands in the queue with the take-over link, and **Continue** (with an optional note such as a code) resumes the agent in the same browser. Bids that can only be emailed or mailed become a card with the final text; there is no mail transport.
+
+The agent (`src/agent.js`) observes the page (numbered elements in the page and same-origin frames, visible text), asks the model for one JSON action (goto, click, type, select, check, upload, key, human, done, fail) and does it with trusted CDP input. AI is c0mpute first, Anthropic/OpenAI fallback, with backoff when a provider rate-limits. **Secrets never reach a model**: portal passwords and sensitive company fields (EIN, bank, street, ZIP, phone) appear in prompts only as `{{placeholders}}`, are substituted when typed, and are redacted if a page echoes them.
+
+The pipeline itself (ingest, read, score, draft) never starts a submission; `test/safety.test.js` keeps that true, along with operator-only submit surfaces and no mail transport.
 
 ## Sources
 
@@ -44,10 +58,10 @@ The niche filter keeps the model to the bids that could matter. The model (c0mpu
 
 ## Surfaces
 
-- **Web / PWA**: `/` (stats, best fits in our niches), `/solicitations?niche=`, `/profile` (our niches), `/s/:id`, `/queue?niche=` (Sign in with CoinPay; operators by CoinPay `sub` allowlist, never email), `/p/:id` proposal. Installable.
-- **HTTP API**: `/api/v1/solicitations?niche=in|out|all|<name>`, `/profile`, `/profile/search`, `/sources`, `/stats`; operator: `/interventions?niche=`, `/proposals/:id`, `/solicitations/:id/draft`, `/ingest/digest`, `/run/:job` (`profile`, `rescreen`), `POST /profile/crawl`, `POST /profile/pages`, `PUT /profile`. See `/docs`.
-- **MCP**: streamable HTTP at `/mcp`: `search_solicitations` (niche filter), `get_solicitation`, `list_sources`, `stats`, `get_profile`, `search_profile_pages`; operator (Bearer key): `list_interventions`, `get_proposal`, `resolve_intervention`, `draft_proposal`, `ingest_digest`, `crawl_profile`, `update_profile`.
-- **CLI + TUI**: `npx @profullstack/gov-contracts search software --niche "Agentic engineering"`, `niches`, `site <words>`, `profile crawl|set|rescreen`, `queue`, `card`, `done`, `tui`, `mcp` (stdio bridge), `serve`.
+- **Web / PWA**: `/` (stats, best fits in our niches), `/solicitations?niche=` (Submit per row), `/profile` (our niches), `/s/:id`, `/submissions/:id` (live), `/queue?niche=` (Sign in with CoinPay; operators by CoinPay `sub` allowlist, never email), `/p/:id` proposal. Installable.
+- **HTTP API**: `/api/v1/solicitations?niche=in|out|all|<name>`, `/profile`, `/profile/search`, `/sources`, `/stats`; operator: `/interventions?niche=`, `/proposals/:id`, `/solicitations/:id/draft`, `/solicitations/:id/submit`, `/submissions/:id` (+ `/continue`, `/cancel`), `/ingest/digest`, `/run/:job` (`profile`, `rescreen`), `POST /profile/crawl`, `POST /profile/pages`, `PUT /profile`. See `/docs`.
+- **MCP**: streamable HTTP at `/mcp`: `search_solicitations` (niche filter), `get_solicitation`, `list_sources`, `stats`, `get_profile`, `search_profile_pages`; operator (Bearer key): `list_interventions`, `get_proposal`, `resolve_intervention`, `draft_proposal`, `submit_bid`, `get_submission`, `continue_submission`, `cancel_submission`, `ingest_digest`, `crawl_profile`, `update_profile`.
+- **CLI + TUI**: `npx @profullstack/gov-contracts search software --niche "Agentic engineering"`, `niches`, `site <words>`, `profile crawl|set|rescreen`, `submit <id>`, `submission <id>`, `continue <id>`, `queue`, `card`, `done`, `tui`, `mcp` (stdio bridge), `serve`.
 
 Public reads: 60 a minute free, then a $1 USDC day pass (CoinPay / x402). Operators are not metered.
 
@@ -71,6 +85,11 @@ DB_PATH=./data/gov.db OPERATOR_API_KEY=... C0MPUTE_API_KEY=... node src/server.j
 | `DRAFT_MIN_FIT` (60), `DECIDE_MIN_FIT` (40) | thresholds |
 | `PROFILE_DOMAIN` (profullstack.com), `PROFILE_MAX_PAGES` (40), `PROFILE_EVERY` (7d), `PROFILE_DISABLED` | the website the niches are read from |
 | `C0MPUTE_JOBS_URL`, `C0MPUTE_JOBS_TOKEN` / `C0MPUTE_CRAWL_CLI=1`, `C0MPUTE_CRAWL_TIMEOUT_MS` (25000), `C0MPUTE_CRAWL_MAX_PRICE` (0.01) | spider through c0mpute `crawl.fetch`; `C0MPUTE_CRAWL=0` reads directly |
+| `C0MPUTE_ACCOUNT_KEY` | a full c0mpute account key (`c0k_`) that rents the agent's browser; OAuth app keys cannot rent |
+| `GOV_COMPANY` | JSON company profile for forms: legal_name, street, city, state, zip, contact_name, contact_email, phone, uei, ein... |
+| `GOV_PORTAL_LOGINS` | JSON `{"sam.gov": {"username","password"}, "*": {...}}` for portals we already have accounts on |
+| `GOV_PORTAL_NEW_PASSWORD` | password the agent uses when it creates a portal account |
+| `GOV_RATE_USD_HOUR` (150), `AGENT_C0MPUTE_TIMEOUT_MS` (20000), `SUBMIT_BROWSER_MINUTES` (180), `HANDOFF_WAIT_MS` (45 min) | pricing and agent tuning |
 
 Deploy: `sh deploy/deploy.sh` (c0mpute Apps, state in `/data`).
 
