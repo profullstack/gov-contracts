@@ -83,6 +83,9 @@ input[type=text],input[type=search],select{background:var(--card);color:var(--fg
 .err{color:var(--bad)}.ok{color:var(--ok)}
 pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;overflow:auto;white-space:pre-wrap}
 .foot{max-width:1100px;margin:40px auto 0;padding:0 16px;color:var(--mute)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}.chips a{text-decoration:none}.pill.niche{color:var(--acc2);border-color:var(--acc2)}
+.niche-row{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;align-items:start;border-top:1px solid var(--line);padding:10px 0}
+textarea.kw{width:100%;min-height:60px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px}
 `;
 
 async function layout({ title, description, path = '/', signedIn = null }, body) {
@@ -105,7 +108,7 @@ async function layout({ title, description, path = '/', signedIn = null }, body)
 <script type="module" data-webmcp src="https://cdn.jsdelivr.net/npm/@profullstack/webmcp@0.2.1/src/embed.js" data-mcp="/mcp" data-pages='{"home":"/","solicitations":"/solicitations","docs":"/docs"}'></script>
 </head>
 <body>
-<header class="top"><a class="brand" href="/">gov<span>.procurement</span></a><nav><a href="/solicitations">Solicitations</a><a href="/docs">Docs</a>${auth}</nav></header>
+<header class="top"><a class="brand" href="/">gov<span>.procurement</span></a><nav><a href="/solicitations">Solicitations</a><a href="/profile">Niches</a><a href="/docs">Docs</a>${auth}</nav></header>
 <main>${body}</main>
 ${site}
 ${pit}
@@ -132,13 +135,14 @@ export function mdLite(text) {
   return out.join('');
 }
 
+const nichePills = (s) => (Array.isArray(s.niches) && s.niches.length ? `<div>${s.niches.slice(0, 3).map((n) => `<span class="pill niche">${h(n)}</span>`).join('')}</div>` : '');
 const fitPill = (s) => (s.fit_score != null ? `<span class="pill fit" title="fit score">${h(s.fit_score)}</span>` : '');
 const due = (d) => (d ? h(String(d).slice(0, 10)) : '');
 
 function solTable(rows, { showFit }) {
   if (!rows.length) return '<p class="note">Nothing here yet. The first ingest runs a minute after start; sources refresh every 6 hours.</p>';
   return `<div class="tw"><table><thead><tr>${showFit ? '<th>Fit</th>' : ''}<th>Solicitation</th><th>Buyer</th><th>Due</th><th>Source</th></tr></thead><tbody>${rows
-    .map((s) => `<tr>${showFit ? `<td>${fitPill(s) || `<span class="pill">${h(s.status)}</span>`}</td>` : ''}<td><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a>${s.number ? `<div class="note">${h(s.number)}</div>` : ''}</td><td>${h(s.agency || '')}<div class="note">${h(s.level || '')}${s.region ? ' · ' + h(s.region) : ''}</div></td><td>${due(s.due_at)}</td><td>${h(s.source)}</td></tr>`)
+    .map((s) => `<tr>${showFit ? `<td>${fitPill(s) || `<span class="pill">${h(s.status)}</span>`}</td>` : ''}<td><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a>${s.number ? `<div class="note">${h(s.number)}</div>` : ''}${nichePills(s)}</td><td>${h(s.agency || '')}<div class="note">${h(s.level || '')}${s.region ? ' · ' + h(s.region) : ''}</div></td><td>${due(s.due_at)}</td><td>${h(s.source)}</td></tr>`)
     .join('')}</tbody></table></div>`;
 }
 
@@ -149,12 +153,14 @@ ${error ? `<p class="warn err">${h(error)}</p>` : ''}
 <p class="lede">gov.procurement watches federal, state, county and city bid sources, reads each RFP, scores how well it fits what we do (software, security, automation, hardware rental), drafts a compliant proposal and puts every step that needs a human into one queue: price it, sign the forms, register on the portal, review and submit.</p>
 <div class="stats">
 <div class="stat"><b>${h(stats.open_solicitations)}</b><span>open solicitations</span></div>
+<div class="stat"><b>${h(stats.in_niche ?? 0)}</b><span>in our niches</span></div>
 <div class="stat"><b>${h(stats.by_status?.scored || 0)}</b><span>scored, not drafted</span></div>
 <div class="stat"><b>${h(stats.drafts)}</b><span>proposal drafts</span></div>
 <div class="stat"><b>${h(stats.interventions_open)}</b><span>waiting on a person</span></div>
 </div>
 <p class="warn"><b>Never automatic:</b> ${Object.values(HUMAN_ONLY).join('; ')}. Those are queue cards only.</p>
-<h2>${isOperator ? 'Best fits' : 'Recently found'}</h2>
+<h2>${isOperator ? 'Best fits in our niches' : 'Recently found in our niches'}</h2>
+<p class="note">Niches are read from our own website. <a href="/profile">See or change them</a>.</p>
 ${solTable(top, { showFit: isOperator })}
 <p><a class="btn" href="/solicitations">All open solicitations</a> ${signedIn ? '<a class="btn primary" href="/queue">Open the queue</a>' : '<a class="btn primary" href="/signin?next=/queue">Sign in with CoinPay</a>'}</p>
 <h2>Every surface</h2>
@@ -162,10 +168,12 @@ ${solTable(top, { showFit: isOperator })}
   return layout({ title: 'gov.procurement: government contract opportunities, read and drafted', description: 'Find federal, state and local government contract opportunities, read the RFP, score the fit and draft a proposal. Every submission stays a human step.', signedIn }, body);
 }
 
-export async function solicitationsPage({ rows, q, level, source, signedIn, isOperator }) {
+export async function solicitationsPage({ rows, q, level, source, niche = 'in', niches = [], profile, signedIn, isOperator }) {
   const opt = (v, cur, label) => `<option value="${h(v)}"${v === cur ? ' selected' : ''}>${h(label)}</option>`;
   const body = `<h1>Open solicitations</h1>
+<p class="note">${niche === 'all' ? 'Every open bid.' : niche === 'in' ? `Only bids in our niches, read from <a href="/profile">${h(profile?.domain || 'our site')}</a>.` : niche === 'out' ? 'Bids outside our niches.' : `Niche: ${h(niche)}.`}</p>
 <form class="row" method="get" action="/solicitations">
+<select name="niche" aria-label="Niche">${opt('in', niche, 'Our niches')}${niches.map((n) => opt(n.niche, niche, `${n.niche} (${n.n})`)).join('')}${opt('out', niche, 'Outside our niches')}${opt('all', niche, 'Everything')}</select>
 <input type="search" name="q" value="${h(q || '')}" placeholder="software, permit, cybersecurity..." aria-label="Search">
 <select name="level" aria-label="Level">${opt('', level || '', 'Any level')}${['federal', 'state', 'county', 'city'].map((l) => opt(l, level, l)).join('')}</select>
 <select name="source" aria-label="Source">${opt('', source || '', 'Any source')}${['sam', 'lacounty', 'digest'].map((l) => opt(l, source, l)).join('')}</select>
@@ -214,6 +222,7 @@ export function cardHtml(iv) {
   return `<article class="card" id="iv-${h(iv.id)}">
 <div class="eyebrow">${h(KIND_LABEL[iv.kind] || iv.kind)}${iv.due_at ? ` · due ${due(iv.due_at)}` : ''}${iv.fit_score != null ? ` · fit ${h(iv.fit_score)}` : ''}${resolved ? ` · ${h(iv.status)}` : ''}</div>
 <h3>${h(iv.title)}</h3>
+${Array.isArray(iv.niches) && iv.niches.length ? `<div>${iv.niches.slice(0, 3).map((n) => `<span class="pill niche">${h(n)}</span>`).join('')}</div>` : ''}
 ${iv.agency ? `<div class="meta">${h(iv.agency)}${iv.number ? ` · ${h(iv.number)}` : ''}${iv.solicitation_id ? ` · <a href="/s/${encodeURIComponent(iv.solicitation_id)}">solicitation</a>` : ''}${iv.proposal_id ? ` · <a href="/p/${h(iv.proposal_id)}">proposal</a>` : ''}</div>` : ''}
 ${mdLite(iv.body)}
 ${iv.copy_text ? `<textarea readonly id="copy-${h(iv.id)}" aria-label="Text to copy">${h(iv.copy_text)}</textarea><div class="note">${h(iv.copy_text.length)} characters</div>` : ''}
@@ -231,10 +240,14 @@ ${resolved ? `<p class="note">${h(iv.status)} ${iv.resolved_at ? h(iv.resolved_a
 
 const COPY_JS = `<script>document.addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(!b)return;const t=document.getElementById(b.dataset.copy);navigator.clipboard.writeText(t.value).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1500)})});</script>`;
 
-export async function queuePage({ items, status, counts, account }) {
-  const tab = (v, label) => `<a class="btn${status === v ? ' primary' : ''}" href="/queue?status=${v}">${label}${counts[v] != null ? ` (${counts[v]})` : ''}</a>`;
+export async function queuePage({ items, status, counts, niche = 'in', hidden = 0, niches = [], profile, account }) {
+  const qs = (o) => new URLSearchParams({ status, niche, ...o }).toString();
+  const tab = (v, label) => `<a class="btn${status === v ? ' primary' : ''}" href="/queue?${qs({ status: v })}">${label}${counts[v] != null ? ` (${counts[v]})` : ''}</a>`;
+  const chip = (v, label) => `<a class="pill${niche === v ? ' fit' : ''}" href="/queue?${qs({ niche: v })}">${h(label)}</a>`;
   const body = `<h1>Interventions</h1>
 <p class="lede">Everything the system cannot do on its own. Signed in as ${h(account?.name || 'operator')}.</p>
+<div class="chips">${chip('in', 'Our niches')}${niches.slice(0, 10).map((n) => chip(n.niche, n.niche)).join('')}${chip('all', 'Everything')}</div>
+${hidden > 0 ? `<p class="note">${h(hidden)} card${hidden === 1 ? '' : 's'} outside ${niche === 'in' ? 'our niches' : h(niche)} hidden. <a href="/queue?${qs({ niche: 'all' })}">Show everything</a> or <a href="/profile">change the niches</a> (read from ${h(profile?.domain || 'our site')}).</p>` : ''}
 <div class="row">${tab('open', 'Open')}${tab('done', 'Done')}${tab('dismissed', 'Dismissed')}${tab('all', 'All')}</div>
 <div class="cards">${items.length ? items.map(cardHtml).join('') : '<p class="note">Nothing waiting on you.</p>'}</div>${COPY_JS}`;
   return layout({ title: 'Queue · gov.procurement', description: 'Human intervention queue.', path: '/queue', signedIn: account }, body);
@@ -247,6 +260,35 @@ export async function proposalPage({ p, s, account }) {
 <div class="row"><button type="button" data-copy="pmd">Copy markdown</button></div>
 <textarea id="pmd" readonly style="width:100%;min-height:70vh;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:12px">${h(p.markdown)}</textarea>${COPY_JS}`;
   return layout({ title: `Proposal: ${s.title}`, description: 'Proposal draft', path: `/p/${p.id}`, signedIn: account }, body);
+}
+
+export async function profilePage({ p, pages, running, library, isOperator, signedIn, notice }) {
+  const vias = pages.reduce((a, x) => ({ ...a, [x.via]: (a[x.via] || 0) + 1 }), {});
+  const niches = p.niches.map((n, i) => (isOperator
+    ? `<div class="niche-row"><input type="checkbox" name="enabled" value="${i}" id="n${i}"${n.enabled !== false ? ' checked' : ''}><div><label for="n${i}"><b>${h(n.name)}</b></label>${n.evidence ? `<div class="note">${h(n.evidence)}</div>` : ''}<textarea class="kw" name="kw_${i}" aria-label="Keywords for ${h(n.name)}">${h(n.keywords.join(', '))}</textarea></div></div>`
+    : `<div class="niche-row"><span class="pill${n.enabled !== false ? ' fit' : ''}">${n.enabled !== false ? 'on' : 'off'}</span><div><b>${h(n.name)}</b>${n.evidence ? `<div class="note">${h(n.evidence)}</div>` : ''}<div class="note">${h(n.keywords.slice(0, 14).join(', '))}</div></div></div>`)).join('');
+  const missing = library.filter((l) => !p.niches.some((n) => n.name.toLowerCase() === l.name.toLowerCase()));
+  const source = p.source === 'default' ? 'hand-written default (site not read yet)' : p.source;
+  const body = `<h1>Our niches</h1>
+${notice ? `<p class="warn">${h(notice)}</p>` : ''}
+${running ? `<p class="warn">Reading ${h(running)} now. Refresh in a minute.</p>` : ''}
+<p class="lede">${h(p.summary)}</p>
+<p><span class="pill">${h(p.company)}</span>${p.domain ? `<span class="pill">${h(p.domain)}</span>` : ''}<span class="pill">${h(source)}</span>${p.method ? `<span class="pill">${h(p.method)}</span>` : ''}${p.crawled_at ? `<span class="pill">read ${h(String(p.crawled_at).slice(0, 16).replace('T', ' '))}</span>` : ''}<span class="pill">${h(p.indexed_pages ?? pages.length)} pages indexed</span>${Object.entries(vias).map(([k, v]) => `<span class="pill">${h(k)}: ${h(v)}</span>`).join('')}</p>
+${p.ai_error ? `<p class="note err">The model did not answer (${h(p.ai_error)}); niches come from the site's own wording.</p>` : ''}
+<p class="note">Every bid is matched against these niches (title first; NAICS ${h(p.naics.join(', '))} counts too). Bids outside them are never read, scored or drafted, and their cards stay out of the queue's default view.</p>
+${isOperator ? `<form method="post" action="/profile" class="row"><input type="hidden" name="action" value="crawl"><input type="text" name="domain" value="${h(p.domain || '')}" aria-label="Domain" placeholder="profullstack.com"><input type="text" name="max_pages" value="40" aria-label="Pages" size="4"><button class="primary"${running ? ' disabled' : ''}>Read the site again</button></form>
+<p class="note">Pages are fetched through c0mpute (crawl.fetch) when a worker is free, otherwise directly (robots.txt honoured). A model (c0mpute first) names the niches; niches you switch off stay off after a re-read.</p>
+<form method="post" action="/profile">
+<h2>Niches</h2>${niches}
+<h2>Add a niche</h2>
+<div class="row"><input type="text" name="new_name" list="lib" placeholder="Agentic engineering" aria-label="Niche name" style="flex:1"><datalist id="lib">${missing.map((l) => `<option value="${h(l.name)}">`).join('')}</datalist></div>
+<textarea class="kw" name="new_keywords" placeholder="keywords a bid title would use, comma separated (blank = the library's list for that name)" aria-label="New niche keywords"></textarea>
+<h2>NAICS codes</h2><input type="text" name="naics" value="${h(p.naics.join(', '))}" style="width:100%" aria-label="NAICS codes">
+<h2>Never a fit</h2><textarea class="kw" name="negative" aria-label="Negative keywords">${h(p.negative_keywords.join(', '))}</textarea>
+<p class="row"><button class="primary">Save and re-screen open bids</button></p></form>`
+    : `<h2>Niches</h2>${niches}<p class="note">Operators can edit these after signing in.</p>`}
+${pages.length ? `<h2>Pages read</h2><ul>${pages.slice(0, 60).map((x) => `<li><a href="${h(x.url)}" rel="noopener" target="_blank">${h(x.title || x.url)}</a> <span class="note">${h(x.via)} · ${h(x.text_chars || 0)} chars</span></li>`).join('')}</ul>` : ''}`;
+  return layout({ title: 'Our niches · gov.procurement', description: 'The niches bids are filtered by, read from our own website.', path: '/profile', signedIn }, body);
 }
 
 export async function messagePage({ title, message, signedIn, status = 200 }) {
@@ -263,6 +305,10 @@ export const MCP_TOOLS_DOC = [
   ['resolve_intervention', 'Operator: mark a card done or dismissed (records what a PERSON did).'],
   ['draft_proposal', 'Operator: queue a (re)draft for a solicitation.'],
   ['ingest_digest', 'Operator: add the solicitations listed in a forwarded bid digest.'],
+  ['get_profile', 'Our niche profile (read from our website) and open bids per niche.'],
+  ['search_profile_pages', 'Full-text search over our indexed website pages.'],
+  ['crawl_profile', 'Operator: re-read a website and re-derive the niches.'],
+  ['update_profile', 'Operator: edit niches, NAICS and never-a-fit words; re-screens open bids.'],
 ];
 
 export async function docsPage({ signedIn }) {
@@ -271,11 +317,14 @@ export async function docsPage({ signedIn }) {
 <h2 id="pipeline">Pipeline</h2>
 <ol><li><b>Ingest</b> every 6 h: SAM.gov opportunities (federal), County of Los Angeles open solicitations; forwarded bid digests on demand. Where to look comes from Datamart's contracts registry (<code>contracts_sources</code>).</li>
 <li><b>Read</b>: the full notice, NAICS, set-aside, contacts, and the text of up to 3 public PDF attachments.</li>
+<li><b>Niche</b>: our niches are read from our own website (<a href="/profile">/profile</a>): the spider fetches its pages through c0mpute <code>crawl.fetch</code> (direct when no worker is free), indexes them, and a model names the niches and the words a bid title uses for each. Every bid is matched against them; bids outside them stop here.</li>
 <li><b>Fit</b>: a keyword pre-filter, then a model (c0mpute first, OpenAI/Claude fallback) scores 0-100 against our capabilities and lists requirements, forms and registrations.</li>
 <li><b>Draft</b> (fit 60+): cover letter, technical approach, compliance matrix, forms checklist, pricing structure with every number blank.</li>
 <li><b>Queue</b>: register on the portal, set the price, sign/certify forms, review and submit by hand. 40-59 asks a person "worth a bid?".</li></ol>
 <h2 id="api">HTTP API</h2>
-<pre>GET  /api/v1/solicitations?q=&level=&source=&limit=&order=fit|due|new
+<pre>GET  /api/v1/solicitations?q=&level=&source=&niche=in|out|all|&lt;niche name&gt;&limit=&order=fit|due|new|niche
+GET  /api/v1/profile                 our niches, read from our website
+GET  /api/v1/profile/search?q=       full-text search over the indexed site
 GET  /api/v1/solicitations/:id
 GET  /api/v1/sources
 GET  /api/v1/stats
@@ -285,13 +334,19 @@ POST /api/v1/interventions/:id        {"status":"done"|"dismissed"|"open","note"
 GET  /api/v1/proposals/:id            (?format=md)
 POST /api/v1/solicitations/:id/draft
 POST /api/v1/ingest/digest            {"text":"...forwarded digest body..."}
-POST /api/v1/run/:job                 ingest-sam | ingest-lacounty | work</pre>
+POST /api/v1/run/:job                 ingest-sam | ingest-lacounty | work | profile | rescreen
+POST /api/v1/profile/crawl           {"domain":"profullstack.com","max_pages":40}
+POST /api/v1/profile/pages           {"domain":"...","pages":[{"url","title","text","via"}]}  (pages you read yourself)
+PUT  /api/v1/profile                 {"niches":[{"name","keywords","enabled"}],"naics":[],"negative_keywords":[]}</pre>
 <h2 id="mcp">MCP</h2>
 <p>Streamable HTTP at <code>${h(SITE)}mcp</code>. Operator tools need the Bearer key on the connection.</p>
 <table><tbody>${MCP_TOOLS_DOC.map(([n, d]) => `<tr><td><code>${n}</code></td><td>${h(d)}</td></tr>`).join('')}</tbody></table>
 <h2 id="cli">CLI and TUI</h2>
 <pre>npx @profullstack/gov-contracts search software --level county
 gov-contracts show sam:&lt;id&gt;
+gov-contracts niches                # our niche profile
+gov-contracts search software --niche "Agentic engineering"
+gov-contracts profile crawl profullstack.com --local   # read the site here with the c0mpute spider, then upload
 gov-contracts queue                 # needs GOV_CONTRACTS_KEY
 gov-contracts done &lt;card-id&gt; "confirmation 12345"
 gov-contracts digest &lt; digest.txt

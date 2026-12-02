@@ -25,7 +25,7 @@ export const ProposalSchema = z.object({
   questions_for_buyer: z.array(z.string()).default([]),
 });
 
-const SYSTEM = `You write government proposal DRAFTS for ${PROFILE.company} for a person to review. ${PROFILE.summary}
+const system = () => `You write government proposal DRAFTS for ${PROFILE.company} for a person to review. ${PROFILE.summary}
 Rules:
 - Respond to the buyer's actual requirements; reuse their section names and requirement wording in the compliance matrix.
 - NEVER state a price, rate, discount or total. Pricing is only the structure (line items and units); a person fills in numbers.
@@ -151,7 +151,7 @@ export async function draftProposal(sol, docs, { ai, timeoutMs } = {}) {
     for (const part of PARTS) {
       try {
         const r = await ai.generateObject({
-          system: SYSTEM,
+          system: system(),
           user: `${context}\n\n${part.ask}`,
           schema: part.schema,
           jsonSchema: z.toJSONSchema(part.schema),

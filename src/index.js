@@ -6,4 +6,7 @@ export { parseDigest, parseMyGovWatch } from './sources/digest.js';
 export { draftProposal, toMarkdown, vendorPortals, ProposalSchema } from './propose.js';
 export { ingestSource, ingestDigest, workTick, startDaemon } from './pipeline.js';
 export { makeAi, aiStatus } from './ai.js';
+export { DEFAULT_PROFILE, NICHE_LIBRARY, nicheMatch, normalizeProfile, activeProfile, setActiveProfile } from './niche.js';
+export { crawlSite, makePageFetcher, extractLinks, parseSitemap, pageSummary } from './spider.js';
+export { buildProfile, applyPages, deriveProfile, getProfile, saveProfile, rescreen, searchPages } from './profile.js';
 export { VERSION } from './version.js';
