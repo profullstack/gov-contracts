@@ -3,8 +3,8 @@
  * gov-contracts CLI + TUI. Talks to the hosted API (GOV_CONTRACTS_API, default
  * https://gov.procurement.pit.world). Operator commands need GOV_CONTRACTS_KEY.
  * `serve` runs your own instance (API, MCP, PWA and the scheduled updater).
- * Nothing here submits, registers, signs, prices or emails: `done` only
- * records what a person did.
+ * `submit` is the operator's one click: AI agents on a c0mpute browser price,
+ * register and submit the bid. `done` records what a person did by hand.
  */
 import { createInterface } from 'node:readline/promises';
 import { readFileSync } from 'node:fs';
@@ -55,6 +55,10 @@ operator (GOV_CONTRACTS_KEY):
   gov-contracts dismiss <id> [note]
   gov-contracts proposal <id>          markdown of a draft (proposal id or solicitation id)
   gov-contracts draft <solicitation id>
+  gov-contracts submit <solicitation id> [--price 12345]   one click: agents register + submit
+  gov-contracts submission <id>        status, steps, what the agent needs from you
+  gov-contracts continue <id> [note]   after you did the step in the live browser
+  gov-contracts submissions
   gov-contracts digest [file]          add the bids listed in a forwarded digest (or stdin)
   gov-contracts run ingest-sam|ingest-lacounty|work
   gov-contracts tui                    work the queue in the terminal
@@ -152,6 +156,17 @@ const commands = {
   async dismiss() { console.log(JSON.stringify(await call(`/api/v1/interventions/${pos[0]}`, { method: 'POST', body: { status: 'dismissed', note: pos.slice(1).join(' ') } }), null, 2)); },
   async proposal() { process.stdout.write(await call(`/api/v1/proposals/${encodeURIComponent(pos[0] || '')}?format=md`, { raw: true })); },
   async draft() { console.log(JSON.stringify(await call(`/api/v1/solicitations/${encodeURIComponent(pos[0] || '')}/draft`, { method: 'POST' }), null, 2)); },
+  async submit() { console.log(JSON.stringify(await call(`/api/v1/solicitations/${encodeURIComponent(pos[0] || '')}/submit`, { method: 'POST', body: flags.price ? { price: Number(flags.price) } : {} }), null, 2)); },
+  async submission() {
+    const b = await call(`/api/v1/submissions/${encodeURIComponent(pos[0] || '')}`);
+    if (flags.json) return out(b);
+    console.log(`${b.status}${b.confirmation ? `  confirmation ${b.confirmation}` : ''}${b.price ? `  $${b.price.total}` : ''}${b.error ? `\nerror: ${b.error}` : ''}${b.human_reason ? `\nneeds you: ${b.human_reason}\nopen ${API}/submissions/${b.id}` : ''}`);
+    for (const e of (b.log || []).slice(-15)) console.log(`  ${String(e.at).slice(11, 19)} ${e.stage || ''} ${e.action || ''} ${e.result || ''}`);
+  },
+  async continue() { console.log(JSON.stringify(await call(`/api/v1/submissions/${encodeURIComponent(pos[0] || '')}/continue`, { method: 'POST', body: { note: pos.slice(1).join(' ') } }), null, 2)); },
+  async submissions() {
+    for (const b of await call('/api/v1/submissions')) console.log(`${b.status.padEnd(14)} ${String(b.due_at || '').slice(0, 10).padEnd(10)} ${b.title.slice(0, 70)}  ${b.id}`);
+  },
   async digest() {
     const text = pos[0] ? readFileSync(pos[0], 'utf8') : await stdin();
     if (!text.trim()) throw new Error('Give a file or pipe the digest text on stdin.');

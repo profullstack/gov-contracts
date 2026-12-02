@@ -4,7 +4,7 @@
  * and Done / Dismiss with a note.
  */
 import { footerHtml } from '@profullstack/footer';
-import { HUMAN_ONLY } from './safety.js';
+import { HUMAN_ONLY, NEEDS_AUTHORIZATION } from './safety.js';
 import { SITE } from './auth.js';
 import { VERSION } from './version.js';
 
@@ -135,34 +135,44 @@ export function mdLite(text) {
 const fitPill = (s) => (s.fit_score != null ? `<span class="pill fit" title="fit score">${h(s.fit_score)}</span>` : '');
 const due = (d) => (d ? h(String(d).slice(0, 10)) : '');
 
-function solTable(rows, { showFit }) {
+const SUB_LABEL = { queued: 'Starting', drafting: 'Drafting', pricing: 'Pricing', browser: 'Opening browser', registering: 'Registering', submitting: 'Submitting', waiting_human: 'Needs you', submitted: 'Submitted', failed: 'Failed', cancelled: 'Cancelled' };
+
+/** The one-click Submit button, or where the last submission stands. */
+export function submitCell(s, sub) {
+  const done = sub && sub.status === 'submitted';
+  const live = sub && !['submitted', 'failed', 'cancelled'].includes(sub.status);
+  if (done || live) return `<a class="btn${sub.status === 'waiting_human' ? ' primary' : ''}" href="/submissions/${h(sub.id)}">${h(SUB_LABEL[sub.status] || sub.status)}</a>`;
+  return `<form method="post" action="/s/${encodeURIComponent(s.id)}/submit"><button class="primary" title="AI agents register on the portal if needed and submit this bid on a c0mpute browser">Submit</button></form>${sub ? `<a class="note" href="/submissions/${h(sub.id)}">last: ${h(sub.status)}</a>` : ''}`;
+}
+
+function solTable(rows, { showFit, subs = {} }) {
   if (!rows.length) return '<p class="note">Nothing here yet. The first ingest runs a minute after start; sources refresh every 6 hours.</p>';
-  return `<div class="tw"><table><thead><tr>${showFit ? '<th>Fit</th>' : ''}<th>Solicitation</th><th>Buyer</th><th>Due</th><th>Source</th></tr></thead><tbody>${rows
-    .map((s) => `<tr>${showFit ? `<td>${fitPill(s) || `<span class="pill">${h(s.status)}</span>`}</td>` : ''}<td><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a>${s.number ? `<div class="note">${h(s.number)}</div>` : ''}</td><td>${h(s.agency || '')}<div class="note">${h(s.level || '')}${s.region ? ' · ' + h(s.region) : ''}</div></td><td>${due(s.due_at)}</td><td>${h(s.source)}</td></tr>`)
+  return `<div class="tw"><table><thead><tr>${showFit ? '<th>Fit</th>' : ''}<th>Solicitation</th><th>Buyer</th><th>Due</th><th>Source</th>${showFit ? '<th></th>' : ''}</tr></thead><tbody>${rows
+    .map((s) => `<tr>${showFit ? `<td>${fitPill(s) || `<span class="pill">${h(s.status)}</span>`}</td>` : ''}<td><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a>${s.number ? `<div class="note">${h(s.number)}</div>` : ''}</td><td>${h(s.agency || '')}<div class="note">${h(s.level || '')}${s.region ? ' · ' + h(s.region) : ''}</div></td><td>${due(s.due_at)}</td><td>${h(s.source)}</td>${showFit ? `<td>${submitCell(s, subs[s.id])}</td>` : ''}</tr>`)
     .join('')}</tbody></table></div>`;
 }
 
-export async function homePage({ stats, top, signedIn, isOperator, error }) {
+export async function homePage({ stats, top, signedIn, isOperator, error, subs = {} }) {
   const body = `
 ${error ? `<p class="warn err">${h(error)}</p>` : ''}
-<h1>Government contracts, read and drafted. Submitted by a person.</h1>
-<p class="lede">gov.procurement watches federal, state, county and city bid sources, reads each RFP, scores how well it fits what we do (software, security, automation, hardware rental), drafts a compliant proposal and puts every step that needs a human into one queue: price it, sign the forms, register on the portal, review and submit.</p>
+<h1>Government contracts, read, drafted and submitted in one click.</h1>
+<p class="lede">gov.procurement watches federal, state, county and city bid sources, reads each RFP, scores how well it fits what we do (software, security, automation, hardware rental), drafts a compliant proposal, and on an operator's click AI agents on a c0mpute browser price it, register on the vendor portal and submit it. Steps only a person can do (CAPTCHAs, ID verification, codes) hand over the live browser.</p>
 <div class="stats">
 <div class="stat"><b>${h(stats.open_solicitations)}</b><span>open solicitations</span></div>
 <div class="stat"><b>${h(stats.by_status?.scored || 0)}</b><span>scored, not drafted</span></div>
 <div class="stat"><b>${h(stats.drafts)}</b><span>proposal drafts</span></div>
 <div class="stat"><b>${h(stats.interventions_open)}</b><span>waiting on a person</span></div>
 </div>
-<p class="warn"><b>Never automatic:</b> ${Object.values(HUMAN_ONLY).join('; ')}. Those are queue cards only.</p>
+<p class="warn"><b>Only on an operator's click:</b> ${Object.values(NEEDS_AUTHORIZATION).join('; ')}. <b>Always a person:</b> ${Object.values(HUMAN_ONLY).join('; ')}.</p>
 <h2>${isOperator ? 'Best fits' : 'Recently found'}</h2>
-${solTable(top, { showFit: isOperator })}
+${solTable(top, { showFit: isOperator, subs })}
 <p><a class="btn" href="/solicitations">All open solicitations</a> ${signedIn ? '<a class="btn primary" href="/queue">Open the queue</a>' : '<a class="btn primary" href="/signin?next=/queue">Sign in with CoinPay</a>'}</p>
 <h2>Every surface</h2>
 <p>HTTP API at <code>/api/v1</code>, MCP at <code>/mcp</code>, CLI and TUI: <code>npx @profullstack/gov-contracts</code> (or <code>curl -fsSL ${h(SITE)}install.sh | sh</code>), and this page installs as an app. Public reads are free (60 a minute); past that a $1 USDC day pass over CoinPay / x402.</p>`;
-  return layout({ title: 'gov.procurement: government contract opportunities, read and drafted', description: 'Find federal, state and local government contract opportunities, read the RFP, score the fit and draft a proposal. Every submission stays a human step.', signedIn }, body);
+  return layout({ title: 'gov.procurement: government contract opportunities, read and drafted', description: 'Find federal, state and local government contract opportunities, read the RFP, score the fit and draft a proposal. One click submits it with AI agents.', signedIn }, body);
 }
 
-export async function solicitationsPage({ rows, q, level, source, signedIn, isOperator }) {
+export async function solicitationsPage({ rows, q, level, source, signedIn, isOperator, subs = {} }) {
   const opt = (v, cur, label) => `<option value="${h(v)}"${v === cur ? ' selected' : ''}>${h(label)}</option>`;
   const body = `<h1>Open solicitations</h1>
 <form class="row" method="get" action="/solicitations">
@@ -170,11 +180,11 @@ export async function solicitationsPage({ rows, q, level, source, signedIn, isOp
 <select name="level" aria-label="Level">${opt('', level || '', 'Any level')}${['federal', 'state', 'county', 'city'].map((l) => opt(l, level, l)).join('')}</select>
 <select name="source" aria-label="Source">${opt('', source || '', 'Any source')}${['sam', 'lacounty', 'digest'].map((l) => opt(l, source, l)).join('')}</select>
 <button class="primary">Search</button></form>
-${solTable(rows, { showFit: isOperator })}`;
+${solTable(rows, { showFit: isOperator, subs })}`;
   return layout({ title: 'Open solicitations · gov.procurement', description: 'Open government contract opportunities.', path: '/solicitations', signedIn }, body);
 }
 
-export async function solicitationPage({ s, docs, proposal, isOperator, signedIn }) {
+export async function solicitationPage({ s, docs, proposal, isOperator, signedIn, sub = null }) {
   const contacts = (s.contacts || []).map((c) => `${h(c.name || '')}${c.email ? ` &lt;${h(c.email)}&gt;` : ''}${c.phone ? ` ${h(c.phone)}` : ''}`).join('<br>');
   const fit = isOperator && s.fit
     ? `<div class="card"><div class="eyebrow">Fit ${h(s.fit_score)}/100 · ${h(s.fit.verdict || '')} · ${h(s.fit.method || '')}</div><p>${h(s.fit.summary || '')}</p>
@@ -183,7 +193,11 @@ ${s.fit.risks?.length ? `<b>Risks</b><ul>${s.fit.risks.map((x) => `<li>${h(x)}</
 ${s.fit.requirements?.length ? `<b>Requirements</b><ul>${s.fit.requirements.map((x) => `<li>${h(x)}</li>`).join('')}</ul>` : ''}
 ${s.fit.forms?.length ? `<b>Forms</b><ul>${s.fit.forms.map((x) => `<li>${h(x)}</li>`).join('')}</ul>` : ''}</div>`
     : '';
-  const draftBtn = isOperator ? `<form method="post" action="/s/${encodeURIComponent(s.id)}/draft" class="row"><button class="primary">${proposal ? 'Draft again' : 'Draft a proposal'}</button>${proposal ? `<a class="btn" href="/p/${h(proposal.id)}">Proposal v${h(proposal.version)} (${h(proposal.status)})</a>` : ''}</form>` : '';
+  const draftBtn = isOperator ? `<div class="card"><div class="eyebrow">Submit</div>
+<p class="note">One click: AI agents draft (if needed), price at our rate, register on the vendor portal if we are not on it, and submit on a c0mpute browser. Watch it live; the agent hands you the browser only for CAPTCHAs, ID verification or codes. Leave the price empty to let the agent price it.</p>
+${sub && !['failed', 'cancelled'].includes(sub.status) ? `<p><a class="btn primary" href="/submissions/${h(sub.id)}">${h(SUB_LABEL[sub.status] || sub.status)}${sub.confirmation ? `: ${h(sub.confirmation)}` : ''}</a></p>` : `<form method="post" action="/s/${encodeURIComponent(s.id)}/submit" class="row"><input type="text" name="price" inputmode="decimal" placeholder="Price (optional, USD)" aria-label="Price in USD" style="max-width:200px"><button class="primary">Submit</button>${sub ? `<a class="note" href="/submissions/${h(sub.id)}">last attempt: ${h(sub.status)}</a>` : ''}</form>`}
+</div>
+<form method="post" action="/s/${encodeURIComponent(s.id)}/draft" class="row"><button>${proposal ? 'Draft again' : 'Draft a proposal'}</button>${proposal ? `<a class="btn" href="/p/${h(proposal.id)}">Proposal v${h(proposal.version)} (${h(proposal.status)})</a>` : ''}</form>` : '';
   const body = `<p class="note"><a href="/solicitations">Solicitations</a> / ${h(s.source)}</p>
 <h1>${h(s.title)}</h1>
 <p><span class="pill">${h(s.level || '')}</span><span class="pill">${h(s.notice_type || 'notice')}</span>${s.set_aside ? `<span class="pill">${h(s.set_aside)}</span>` : ''}${s.naics ? `<span class="pill">NAICS ${h(s.naics)}</span>` : ''}</p>
@@ -206,6 +220,7 @@ const KIND_LABEL = {
   sign_or_certify: 'Sign / certify',
   register_vendor: 'Vendor registration',
   decide_bid: 'Bid or no bid',
+  browser_handoff: 'Agent needs you',
   configure_source: 'Source setup',
 };
 
@@ -249,6 +264,37 @@ export async function proposalPage({ p, s, account }) {
   return layout({ title: `Proposal: ${s.title}`, description: 'Proposal draft', path: `/p/${p.id}`, signedIn: account }, body);
 }
 
+export async function submissionPage({ b, s, account }) {
+  const live = !['submitted', 'failed', 'cancelled'].includes(b.status);
+  const price = b.price ? `$${h(Number(b.price.total).toLocaleString('en-US'))} <span class="note">(${h(b.price.set_by)})</span>` : 'pricing...';
+  const steps = (b.log || []).slice(-80).reverse();
+  const body = `<p class="note"><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a> / <a href="/submissions">submissions</a></p>
+<h1>${h(SUB_LABEL[b.status] || b.status)}${b.confirmation ? `: ${h(b.confirmation)}` : ''}</h1>
+<table><tbody>
+<tr><th>Solicitation</th><td>${h(s.title)} · ${h(s.agency || '')} · due ${h(s.due_at || 'n/a')}</td></tr>
+<tr><th>Price</th><td>${price}</td></tr>
+<tr><th>Authorized</th><td>${h(b.authorized_by)} at ${h(b.authorized_at.slice(0, 16).replace('T', ' '))} UTC</td></tr>
+${b.watch_url && live ? `<tr><th>Browser</th><td><a class="btn" href="${h(b.watch_url)}" target="_blank" rel="noopener">Watch live</a> <a class="btn" href="${h(b.takeover_url)}" target="_blank" rel="noopener">Take over</a></td></tr>` : ''}
+${b.error ? `<tr><th>Error</th><td class="err">${h(b.error)}</td></tr>` : ''}
+</tbody></table>
+${b.status === 'waiting_human' ? `<div class="card"><div class="eyebrow">The agent needs you</div><p>${h(b.human_reason)}</p>
+<p><a class="btn primary" href="${h(b.takeover_url)}" target="_blank" rel="noopener">Open the live browser</a></p>
+<form method="post" action="/submissions/${h(b.id)}/continue" class="row"><input type="text" name="note" placeholder="Anything the agent should know (a code, an answer)" aria-label="Note" style="flex:1;min-width:220px"><button class="primary">Continue</button></form></div>` : ''}
+<div class="row">${live ? `<form method="post" action="/submissions/${h(b.id)}/cancel"><button>Cancel</button></form>` : b.status === 'submitted' ? '' : `<form method="post" action="/s/${encodeURIComponent(s.id)}/submit"><button class="primary">Submit again</button></form>`}
+${b.final_markdown ? `<a class="btn" href="/submissions/${h(b.id)}.pdf">Proposal PDF</a>` : ''}</div>
+${b.shot ? `<h2>Last screen</h2><img alt="Last browser screen" style="max-width:100%;border:1px solid var(--line);border-radius:10px" src="data:image/jpeg;base64,${h(b.shot)}">` : ''}
+<h2>Steps</h2>
+<div class="tw"><table><thead><tr><th>Time</th><th>Stage</th><th>What</th></tr></thead><tbody>${steps.map((e) => `<tr><td class="note">${h(String(e.at).slice(11, 19))}</td><td>${h(e.stage || '')}</td><td>${h(e.action ? `${e.action}${e.i != null ? ` [${e.i}]` : ''}: ` : '')}${h(e.result || '')}${e.thought ? `<div class="note">${h(e.thought)}</div>` : ''}</td></tr>`).join('') || '<tr><td colspan="3" class="note">Starting...</td></tr>'}</tbody></table></div>
+${live ? '<script>setTimeout(()=>location.reload(),5000)</script>' : ''}`;
+  return layout({ title: `Submission: ${s.title}`, description: 'Agent submission', path: `/submissions/${b.id}`, signedIn: account }, body);
+}
+
+export async function submissionsPage({ items, account }) {
+  const body = `<h1>Submissions</h1>
+<div class="tw"><table><thead><tr><th>Status</th><th>Solicitation</th><th>Due</th><th>Updated</th></tr></thead><tbody>${items.map((b) => `<tr><td><a class="btn${b.status === 'waiting_human' ? ' primary' : ''}" href="/submissions/${h(b.id)}">${h(SUB_LABEL[b.status] || b.status)}</a></td><td>${h(b.title)}<div class="note">${h(b.agency || '')}${b.confirmation ? ` · ${h(b.confirmation)}` : ''}${b.error ? ` · <span class="err">${h(b.error.slice(0, 120))}</span>` : ''}</div></td><td>${due(b.due_at)}</td><td class="note">${h(String(b.updated_at).slice(0, 16).replace('T', ' '))}</td></tr>`).join('') || '<tr><td colspan="4" class="note">None yet. Click Submit on a solicitation.</td></tr>'}</tbody></table></div>`;
+  return layout({ title: 'Submissions · gov.procurement', description: 'Agent submissions', path: '/submissions', signedIn: account }, body);
+}
+
 export async function messagePage({ title, message, signedIn, status = 200 }) {
   return { status, html: await layout({ title: `${title} · gov.procurement`, description: title, signedIn }, `<h1>${h(title)}</h1><p class="lede">${message}</p>`) };
 }
@@ -263,17 +309,19 @@ export const MCP_TOOLS_DOC = [
   ['resolve_intervention', 'Operator: mark a card done or dismissed (records what a PERSON did).'],
   ['draft_proposal', 'Operator: queue a (re)draft for a solicitation.'],
   ['ingest_digest', 'Operator: add the solicitations listed in a forwarded bid digest.'],
+  ['submit_bid', 'Operator: one click. AI agents on a c0mpute browser register on the portal if needed and submit the bid.'],
+  ['get_submission', 'Operator: where a submission stands (steps, hand-off, confirmation).'],
 ];
 
 export async function docsPage({ signedIn }) {
   const body = `<h1>Docs</h1>
-<p class="lede">gov.procurement is the hosted @profullstack/gov-contracts (v${h(VERSION)}). It reads public bid sources, never writes to them, and never submits, registers, signs, prices or emails anyone.</p>
+<p class="lede">gov.procurement is the hosted @profullstack/gov-contracts (v${h(VERSION)}). It reads public bid sources and drafts proposals on its own. Registering, pricing and submitting happen only when an operator clicks Submit: AI agents then do it on a c0mpute browser, handing the live browser to a person for CAPTCHAs, ID verification and codes. It never emails anyone.</p>
 <h2 id="pipeline">Pipeline</h2>
 <ol><li><b>Ingest</b> every 6 h: SAM.gov opportunities (federal), County of Los Angeles open solicitations; forwarded bid digests on demand. Where to look comes from Datamart's contracts registry (<code>contracts_sources</code>).</li>
 <li><b>Read</b>: the full notice, NAICS, set-aside, contacts, and the text of up to 3 public PDF attachments.</li>
 <li><b>Fit</b>: a keyword pre-filter, then a model (c0mpute first, OpenAI/Claude fallback) scores 0-100 against our capabilities and lists requirements, forms and registrations.</li>
 <li><b>Draft</b> (fit 60+): cover letter, technical approach, compliance matrix, forms checklist, pricing structure with every number blank.</li>
-<li><b>Queue</b>: register on the portal, set the price, sign/certify forms, review and submit by hand. 40-59 asks a person "worth a bid?".</li></ol>
+<li><b>Submit</b> (one click): price, final text and PDF, vendor registration where needed, electronic submission, confirmation recorded. 40-59 asks a person "worth a bid?".</li></ol>
 <h2 id="api">HTTP API</h2>
 <pre>GET  /api/v1/solicitations?q=&level=&source=&limit=&order=fit|due|new
 GET  /api/v1/solicitations/:id
@@ -284,6 +332,9 @@ GET  /api/v1/interventions?status=open|done|dismissed|all
 POST /api/v1/interventions/:id        {"status":"done"|"dismissed"|"open","note":"..."}
 GET  /api/v1/proposals/:id            (?format=md)
 POST /api/v1/solicitations/:id/draft
+POST /api/v1/solicitations/:id/submit {"price": 12345}   one click: agents register + submit (price optional)
+GET  /api/v1/submissions             GET /api/v1/submissions/:id
+POST /api/v1/submissions/:id/continue {"note":"..."}  after a hand-off   POST /api/v1/submissions/:id/cancel
 POST /api/v1/ingest/digest            {"text":"...forwarded digest body..."}
 POST /api/v1/run/:job                 ingest-sam | ingest-lacounty | work</pre>
 <h2 id="mcp">MCP</h2>
@@ -305,7 +356,7 @@ gov-contracts mcp                   # stdio MCP bridge to ${h(SITE)}mcp</pre>
 export const MANIFEST = {
   name: 'gov.procurement',
   short_name: 'gov.procurement',
-  description: 'Government contract opportunities, read and drafted; every submission stays a human step.',
+  description: 'Government contract opportunities, read, drafted and submitted in one click.',
   start_url: '/queue',
   scope: '/',
   display: 'standalone',
@@ -321,5 +372,5 @@ export const SW = `const C='gc-v${VERSION}';
 self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(C).then(c=>c.addAll(['/','/icon.svg','/manifest.webmanifest'])))});
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==C).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{const r=e.request;if(r.method!=='GET'||new URL(r.url).origin!==location.origin)return;
-const p=new URL(r.url).pathname;const priv=/^\\/(api|queue|p|mcp|auth|signin|signout)(\\/|$)/.test(p);
+const p=new URL(r.url).pathname;const priv=/^\\/(api|queue|p|submissions|mcp|auth|signin|signout)(\\/|$)/.test(p);
 e.respondWith(fetch(r).then(res=>{if(res.ok&&!priv){const cp=res.clone();caches.open(C).then(c=>c.put(r,cp))}return res}).catch(()=>caches.match(r).then(m=>m||caches.match('/'))))});`;

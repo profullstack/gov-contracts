@@ -1,7 +1,7 @@
 {
   "name": "@profullstack/gov-contracts",
-  "version": "0.1.0",
-  "description": "Find government contract opportunities (SAM.gov, LA County, forwarded bid digests), read the RFP, score the fit, draft a proposal and queue every human step. Never submits anything on its own. API, CLI, MCP, TUI and PWA.",
+  "version": "0.2.0",
+  "description": "Find government contract opportunities (SAM.gov, LA County, forwarded bid digests), read the RFP, score the fit, draft a proposal, and submit it in one click with AI agents on a c0mpute browser (register, price, submit; CAPTCHAs and ID checks hand off to a person). API, CLI, MCP, TUI and PWA.",
   "type": "module",
   "license": "MIT",
   "author": "Profullstack, Inc.",

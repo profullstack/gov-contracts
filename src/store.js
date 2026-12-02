@@ -103,6 +103,36 @@ CREATE TABLE IF NOT EXISTS sessions (
   account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS submissions (
+  id TEXT PRIMARY KEY,
+  solicitation_id TEXT NOT NULL REFERENCES solicitations(id) ON DELETE CASCADE,
+  proposal_id TEXT,
+  status TEXT NOT NULL,              -- queued | drafting | pricing | browser | registering | submitting | waiting_human | submitted | failed | cancelled
+  authorized_by TEXT NOT NULL,       -- the operator whose click authorized it (CoinPay sub or 'api-key')
+  authorized_at TEXT NOT NULL,
+  price TEXT,                        -- JSON: total, lines, basis, set_by
+  rental_id TEXT,
+  watch_url TEXT,                    -- c0mpute.com/browse watch-only link
+  takeover_url TEXT,                 -- c0mpute.com/browse control link (operators only)
+  human_reason TEXT,                 -- what a person must do while waiting_human
+  human_reply TEXT,
+  confirmation TEXT,
+  error TEXT,
+  log TEXT NOT NULL DEFAULT '[]',    -- JSON steps
+  final_markdown TEXT,
+  shot TEXT,                         -- last screenshot (base64 jpeg)
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sub_sol ON submissions(solicitation_id, created_at);
+CREATE TABLE IF NOT EXISTS registrations (
+  portal TEXT PRIMARY KEY,           -- vendorPortals() key: sam.gov, lacounty, caleprocure, buyer:<name>
+  status TEXT NOT NULL,              -- registered | pending
+  vendor_id TEXT,                    -- UEI, vendor number, supplier ID
+  note TEXT,
+  submission_id TEXT,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   job TEXT NOT NULL,
@@ -307,7 +337,7 @@ export function getIntervention(id) {
 
 /**
  * A person resolves a card. Marking a submit card done records that THEY
- * submitted it (status submitted_by_human); the system never submits.
+ * submitted it by hand (submitted_by_human); agent submissions set `submitted`.
  */
 export function resolveIntervention(id, { status, note, by }) {
   if (!['done', 'dismissed', 'open'].includes(status)) throw new Error('status must be done, dismissed or open');
@@ -317,9 +347,75 @@ export function resolveIntervention(id, { status, note, by }) {
   d.prepare('UPDATE interventions SET status = ?, note = ?, resolved_by = ?, resolved_at = ? WHERE id = ?')
     .run(status, note ? String(note).slice(0, 2000) : null, status === 'open' ? null : by ?? null, status === 'open' ? null : now(), id);
   if (iv.proposal_id && iv.kind === 'submit_proposal') {
-    setProposalStatus(iv.proposal_id, status === 'done' ? 'submitted_by_human' : status === 'dismissed' ? 'declined' : 'draft');
+    // An agent submission already set 'submitted'; a person marking the card done by hand records 'submitted_by_human'.
+    const cur = d.prepare('SELECT status FROM proposals WHERE id = ?').get(iv.proposal_id)?.status;
+    if (!(status === 'done' && cur === 'submitted')) setProposalStatus(iv.proposal_id, status === 'done' ? 'submitted_by_human' : status === 'dismissed' ? 'declined' : 'draft');
   }
   return getIntervention(id);
+}
+
+/* ---------------------------------------------- submissions (agent runs) -- */
+
+const subRow = (r) => (r ? { ...r, price: pj(r.price), log: pj(r.log, []) } : null);
+const SUB_FIELDS = ['proposal_id', 'status', 'price', 'rental_id', 'watch_url', 'takeover_url', 'human_reason', 'human_reply', 'confirmation', 'error', 'final_markdown', 'shot'];
+
+export function createSubmission({ solicitation_id, authorized_by, price = null }) {
+  const id = randomUUID();
+  const t = now();
+  openDb().prepare(`INSERT INTO submissions (id, solicitation_id, status, authorized_by, authorized_at, price, created_at, updated_at)
+    VALUES (?,?,?,?,?,?,?,?)`).run(id, solicitation_id, 'queued', String(authorized_by), t, j(price), t, t);
+  return getSubmission(id);
+}
+export function getSubmission(id) {
+  return subRow(openDb().prepare('SELECT * FROM submissions WHERE id = ?').get(id));
+}
+export function latestSubmission(solicitationId) {
+  return subRow(openDb().prepare('SELECT * FROM submissions WHERE solicitation_id = ? ORDER BY created_at DESC LIMIT 1').get(solicitationId));
+}
+export function listSubmissions({ limit = 50 } = {}) {
+  return openDb().prepare(`SELECT b.id, b.solicitation_id, b.status, b.confirmation, b.error, b.human_reason, b.created_at, b.updated_at, s.title, s.agency, s.due_at
+    FROM submissions b JOIN solicitations s ON s.id = b.solicitation_id ORDER BY b.updated_at DESC LIMIT ?`).all(Math.min(Number(limit) || 50, 200));
+}
+/** Latest submission per solicitation id, for list pages. */
+export function latestSubmissionsFor(ids) {
+  if (!ids.length) return {};
+  const rows = openDb().prepare(`SELECT id, solicitation_id, status, confirmation, created_at FROM submissions WHERE solicitation_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at`).all(...ids);
+  return Object.fromEntries(rows.map((r) => [r.solicitation_id, r]));
+}
+export function setSubmission(id, fields) {
+  const keys = Object.keys(fields).filter((k) => SUB_FIELDS.includes(k));
+  if (!keys.length) return getSubmission(id);
+  const vals = keys.map((k) => (k === 'price' ? j(fields[k]) : fields[k] ?? null));
+  openDb().prepare(`UPDATE submissions SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...vals, now(), id);
+  return getSubmission(id);
+}
+/** Append one agent step (kept to the last 400). */
+export function logSubmission(id, entry) {
+  const d = openDb();
+  const r = d.prepare('SELECT log FROM submissions WHERE id = ?').get(id);
+  if (!r) return;
+  const log = pj(r.log, []);
+  log.push({ at: now(), ...entry });
+  d.prepare('UPDATE submissions SET log = ?, updated_at = ? WHERE id = ?').run(j(log.slice(-400)), now(), id);
+}
+/** On boot: a run the process was in the middle of cannot continue. */
+export function failInterruptedSubmissions() {
+  return openDb().prepare(`UPDATE submissions SET status = 'failed', error = 'the app restarted during the run; click Submit again', updated_at = ?
+    WHERE status NOT IN ('submitted', 'failed', 'cancelled')`).run(now()).changes;
+}
+
+export function getRegistration(portal) {
+  return openDb().prepare('SELECT * FROM registrations WHERE portal = ?').get(portal) || null;
+}
+export function listRegistrations() {
+  return openDb().prepare('SELECT * FROM registrations ORDER BY updated_at DESC').all();
+}
+export function setRegistration(portal, { status, vendor_id, note, submission_id }) {
+  openDb().prepare(`INSERT INTO registrations (portal, status, vendor_id, note, submission_id, updated_at) VALUES (?,?,?,?,?,?)
+    ON CONFLICT(portal) DO UPDATE SET status = excluded.status, vendor_id = COALESCE(excluded.vendor_id, registrations.vendor_id),
+    note = excluded.note, submission_id = excluded.submission_id, updated_at = excluded.updated_at`)
+    .run(portal, status, vendor_id ?? null, note ?? null, submission_id ?? null, now());
+  return getRegistration(portal);
 }
 
 /* ---------------------------------------------------- accounts and sessions -- */
@@ -348,5 +444,5 @@ export function deleteSession(token) {
 /** For tests. */
 export function _reset() {
   const d = openDb();
-  for (const t of ['interventions', 'proposals', 'documents', 'solicitations', 'sessions', 'accounts', 'runs']) d.exec(`DELETE FROM ${t}`);
+  for (const t of ['submissions', 'registrations', 'interventions', 'proposals', 'documents', 'solicitations', 'sessions', 'accounts', 'runs']) d.exec(`DELETE FROM ${t}`);
 }

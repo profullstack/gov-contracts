@@ -92,7 +92,7 @@ test('draft: banner, blank prices, real forms only, and every human card queued 
   assert.deepEqual(kinds, ['register_vendor', 'set_price', 'sign_or_certify', 'submit_proposal']);
   const submit = S.listInterventions({ kind: 'submit_proposal' })[0];
   assert.equal(submit.copy_text, p.markdown);
-  assert.match(submit.body, /Submit it yourself/);
+  assert.match(submit.body, /One click/);
   assert.equal(S.getSolicitation(id).status, 'drafted');
   // Re-draft: same cards (deduped), new version.
   const r2 = await draftProposal(S.getSolicitation(id), S.documentsFor(id), { ai: fakeAi });
