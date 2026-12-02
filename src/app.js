@@ -6,13 +6,15 @@ import { SITE, me, mountAuth, operator } from './auth.js';
 import { aiStatus } from './ai.js';
 import { handleMcp, TOOL_NAMES } from './mcp.js';
 import {
-  ICON, MANIFEST, SW, docsPage, homePage, messagePage, proposalPage, queuePage, solicitationPage, solicitationsPage,
+  ICON, MANIFEST, SW, docsPage, homePage, messagePage, profilePage, proposalPage, queuePage, solicitationPage, solicitationsPage,
 } from './pages.js';
+import { applyPages, buildProfile, crawlRunning, getProfile, pagesFor, rescreen, saveProfile, searchPages } from './profile.js';
+import { NICHE_LIBRARY } from './niche.js';
 import { getDaemon, ingestDigest, ingestSource, workTick } from './pipeline.js';
 import { publicSolicitation, startDraft } from './service.js';
 import { listSources } from './sources/index.js';
 import {
-  documentsFor, getIntervention, getProposal, getSolicitation, latestProposal, listInterventions, openDb, resolveIntervention, searchSolicitations, stats,
+  documentsFor, getIntervention, getProposal, getSolicitation, latestProposal, listInterventions, logRun, nicheCounts, openDb, resolveIntervention, searchSolicitations, stats,
 } from './store.js';
 import { HUMAN_ONLY } from './safety.js';
 import { VERSION } from './version.js';
@@ -90,15 +92,16 @@ const needOperatorPage = async (c) => {
 
 app.get('/', (c) => {
   const isOp = !!operator(c);
-  const top = searchSolicitations({ order: isOp ? 'fit' : 'new', limit: 12 }).map((s) => publicSolicitation(s, isOp));
+  const top = searchSolicitations({ order: isOp ? 'fit' : 'new', niche: 'in', limit: 12 }).map((s) => publicSolicitation(s, isOp));
   return html(c, homePage({ stats: stats(), top, signedIn: me(c), isOperator: isOp, error: c.req.query('signin_error') }));
 });
 
 app.get('/solicitations', (c) => {
   const isOp = !!operator(c);
   const { q, level, source } = c.req.query();
-  const rows = searchSolicitations({ q, level, source, order: isOp ? 'fit' : 'due', limit: 200 }).map((s) => publicSolicitation(s, isOp));
-  return html(c, solicitationsPage({ rows, q, level, source, signedIn: me(c), isOperator: isOp }));
+  const niche = c.req.query('niche') ?? 'in';
+  const rows = searchSolicitations({ q, level, source, niche, order: isOp ? 'fit' : 'due', limit: 200 }).map((s) => publicSolicitation(s, isOp));
+  return html(c, solicitationsPage({ rows, q, level, source, niche, niches: nicheCounts(), profile: getProfile(), signedIn: me(c), isOperator: isOp }));
 });
 
 app.get('/s/:id', async (c) => {
@@ -118,10 +121,12 @@ app.get('/queue', (c) => {
   const op = operator(c);
   if (!op) return needOperatorPage(c);
   const status = ['open', 'done', 'dismissed', 'all'].includes(c.req.query('status')) ? c.req.query('status') : 'open';
-  const all = listInterventions({ status: 'all', limit: 500 });
+  const niche = c.req.query('niche') || 'in';
+  const all = listInterventions({ status: 'all', niche, limit: 500 });
   const counts = { open: 0, done: 0, dismissed: 0, all: all.length };
   for (const i of all) counts[i.status]++;
-  return html(c, queuePage({ items: status === 'all' ? all : all.filter((i) => i.status === status), status, counts, account: op }));
+  const hidden = niche === 'all' ? 0 : listInterventions({ status, niche: 'all', limit: 500 }).length - (status === 'all' ? all.length : counts[status]);
+  return html(c, queuePage({ items: status === 'all' ? all : all.filter((i) => i.status === status), status, counts, niche, hidden, niches: nicheCounts(), profile: getProfile(), account: op }));
 });
 
 app.post('/queue/:id', async (c) => {
@@ -148,6 +153,43 @@ app.get('/p/:id', async (c) => {
   return html(c, proposalPage({ p, s: getSolicitation(p.solicitation_id), account: op }));
 });
 
+app.get('/profile', (c) => {
+  const isOp = !!operator(c);
+  const p = getProfile();
+  return html(c, profilePage({ p, pages: pagesFor(p.domain || ''), running: crawlRunning(), library: NICHE_LIBRARY, isOperator: isOp, signedIn: me(c), notice: c.req.query('notice') }));
+});
+
+/** Start a crawl in the background; the page shows "reading" until it finishes. */
+function startCrawl(domain, maxPages) {
+  if (crawlRunning()) return { status: 'already running', domain: crawlRunning() };
+  buildProfile(domain, { maxPages }).catch((e) => console.error('profile crawl failed', String(e?.message || e).slice(0, 200)));
+  return { status: 'crawling', domain, note: 'Reading the site, then deriving niches (1-5 minutes). GET /api/v1/profile for the result.' };
+}
+
+app.post('/profile', async (c) => {
+  if (!operator(c)) return needOperatorPage(c);
+  const f = await c.req.parseBody({ all: true });
+  const one = (k) => (Array.isArray(f[k]) ? f[k][0] : f[k]);
+  if (one('action') === 'crawl') {
+    try { startCrawl(String(one('domain') || getProfile().domain || ''), Number(one('max_pages') || 40)); } catch (e) { return c.redirect(`/profile?notice=${encodeURIComponent(e.message)}`, 303); }
+    return c.redirect('/profile?notice=Reading+the+site', 303);
+  }
+  const cur = getProfile();
+  const on = new Set([].concat(f.enabled || []).map(String));
+  const niches = cur.niches.map((n, i) => ({ ...n, enabled: on.has(String(i)), keywords: String(one(`kw_${i}`) ?? n.keywords.join(', ')).split(',').map((x) => x.trim()).filter(Boolean) }));
+  const addName = String(one('new_name') || '').trim();
+  const addKw = String(one('new_keywords') || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const lib = NICHE_LIBRARY.find((l) => l.name === addName);
+  if (addName && (addKw.length || lib)) niches.push({ name: addName, keywords: addKw.length ? addKw : lib.keywords, enabled: true });
+  const p = saveProfile({
+    ...cur, niches, source: cur.source?.startsWith('site:') ? `${cur.source}+edited` : cur.source,
+    naics: String(one('naics') ?? cur.naics.join(', ')).split(/[,\s]+/).filter(Boolean),
+    negative_keywords: String(one('negative') ?? cur.negative_keywords.join(', ')).split(',').map((x) => x.trim()).filter(Boolean),
+  });
+  const r = rescreen(p);
+  return c.redirect(`/profile?notice=${encodeURIComponent(`Saved. ${r.in_niche} of ${r.checked} open bids are in your niches (${r.entered} added, ${r.left} filtered out).`)}`, 303);
+});
+
 app.get('/docs', (c) => html(c, docsPage({ signedIn: me(c) })));
 
 /* --------------------------------------------------------------------- API -- */
@@ -157,8 +199,8 @@ const needOp = (c) => json(c, { error: { code: 'operator_only', message: 'Send A
 
 app.get('/api/v1/solicitations', (c) => {
   const isOp = !!operator(c);
-  const { q, level, source, order, limit, offset, status, min_fit } = c.req.query();
-  const rows = searchSolicitations({ q, level, source, order: order || (isOp ? 'fit' : 'due'), limit, offset, status: isOp ? status : undefined, minFit: isOp && min_fit ? Number(min_fit) : null });
+  const { q, level, source, order, limit, offset, status, min_fit, niche } = c.req.query();
+  const rows = searchSolicitations({ q, level, source, niche, order: order || (isOp ? 'fit' : 'due'), limit, offset, status: isOp ? status : undefined, minFit: isOp && min_fit ? Number(min_fit) : null });
   return json(c, { data: rows.map((s) => publicSolicitation(s, isOp)), meta: { count: rows.length, version: VERSION } });
 });
 app.get('/api/v1/solicitations/:id', (c) => {
@@ -168,13 +210,40 @@ app.get('/api/v1/solicitations/:id', (c) => {
   const p = isOp ? latestProposal(s.id) : null;
   return json(c, { data: { ...publicSolicitation(s, isOp), documents: documentsFor(s.id, { withText: false }), ...(p ? { proposal: { id: p.id, version: p.version, status: p.status } } : {}) } });
 });
+app.get('/api/v1/profile', (c) => {
+  const p = getProfile();
+  return json(c, { data: { ...p, crawling: crawlRunning(), niche_counts: nicheCounts(), ...(operator(c) ? { pages: pagesFor(p.domain || '') } : {}) } });
+});
+app.get('/api/v1/profile/search', (c) => json(c, { data: searchPages(c.req.query('q'), { limit: c.req.query('limit') }) }));
+app.post('/api/v1/profile/crawl', async (c) => {
+  if (!operator(c)) return needOp(c);
+  const b = await c.req.json().catch(() => ({}));
+  try { return json(c, { data: startCrawl(String(b.domain || getProfile().domain || ''), Number(b.max_pages || 40)) }, 202); } catch (e) { return json(c, { error: { code: 'bad_request', message: e.message } }, 400); }
+});
+/** Pages read elsewhere (the CLI's local c0mpute spider): {domain, pages: [{url, title, description, headings, text, via}]}. */
+app.post('/api/v1/profile/pages', async (c) => {
+  if (!operator(c)) return needOp(c);
+  const b = await c.req.json().catch(() => ({}));
+  const pages = Array.isArray(b.pages) ? b.pages.filter((p) => p && typeof p.url === 'string').slice(0, 200) : [];
+  if (!b.domain || !pages.length) return json(c, { error: { code: 'bad_request', message: 'Send {"domain": "...", "pages": [{"url", "title", "text", ...}]}' } }, 400);
+  if (crawlRunning()) return json(c, { error: { code: 'busy', message: `already reading ${crawlRunning()}` } }, 409);
+  try { return json(c, { data: await applyPages(String(b.domain), pages) }); } catch (e) { logRun('profile', false, String(e?.message || e).slice(0, 300)); return json(c, { error: { code: 'failed', message: String(e?.message || e).slice(0, 300) } }, 502); }
+});
+/** Edit: {niches?, naics?, negative_keywords?, not_a_fit?, summary?}. Re-screens open bids. */
+app.put('/api/v1/profile', async (c) => {
+  if (!operator(c)) return needOp(c);
+  const b = await c.req.json().catch(() => ({}));
+  const cur = getProfile();
+  const p = saveProfile({ ...cur, ...['niches', 'naics', 'negative_keywords', 'not_a_fit', 'summary', 'capabilities', 'company'].reduce((a, k) => (b[k] !== undefined ? { ...a, [k]: b[k] } : a), {}), source: cur.source?.startsWith('site:') && !cur.source.endsWith('+edited') ? `${cur.source}+edited` : cur.source });
+  return json(c, { data: { profile: p, screened: rescreen(p) } });
+});
 app.get('/api/v1/sources', async (c) => json(c, { data: await listSources() }));
 app.get('/api/v1/stats', (c) => json(c, { data: stats() }));
 app.get('/api/v1/rules', (c) => json(c, { data: { human_only: HUMAN_ONLY } }));
 
 app.get('/api/v1/interventions', (c) => {
   if (!operator(c)) return needOp(c);
-  return json(c, { data: listInterventions({ status: c.req.query('status') || 'open', kind: c.req.query('kind') }) });
+  return json(c, { data: listInterventions({ status: c.req.query('status') || 'open', kind: c.req.query('kind'), niche: c.req.query('niche') || 'all' }) });
 });
 app.get('/api/v1/interventions/:id', (c) => {
   if (!operator(c)) return needOp(c);
@@ -217,7 +286,9 @@ app.post('/api/v1/run/:job', async (c) => {
     if (job === 'work') return json(c, { data: await workTick() });
     const m = /^ingest-(\w+)$/.exec(job);
     if (m) return json(c, { data: await ingestSource(m[1]) });
-    return json(c, { error: { code: 'not_found', message: 'jobs: ingest-sam, ingest-lacounty, work' } }, 404);
+    if (job === 'profile') return json(c, { data: startCrawl(getProfile().domain || process.env.PROFILE_DOMAIN || 'profullstack.com', Number(process.env.PROFILE_MAX_PAGES || 40)) }, 202);
+    if (job === 'rescreen') return json(c, { data: rescreen() });
+    return json(c, { error: { code: 'not_found', message: 'jobs: ingest-sam, ingest-lacounty, work, profile, rescreen' } }, 404);
   } catch (e) {
     return json(c, { error: { code: 'job_failed', message: String(e?.message || e).slice(0, 300) } }, 502);
   }

@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { nicheMatch } from './niche.js';
 
 let db;
 
@@ -111,6 +112,11 @@ CREATE TABLE IF NOT EXISTS runs (
   at TEXT NOT NULL
 );
 `);
+  // 0.2.0: niche match per solicitation (niche.js), refreshed when the profile changes.
+  const cols = new Set(db.prepare('PRAGMA table_info(solicitations)').all().map((c) => c.name));
+  if (!cols.has('niche_score')) db.exec('ALTER TABLE solicitations ADD COLUMN niche_score INTEGER');
+  if (!cols.has('niches')) db.exec("ALTER TABLE solicitations ADD COLUMN niches TEXT");
+  db.exec('CREATE INDEX IF NOT EXISTS sol_niche ON solicitations(niche_score)');
   return db;
 }
 
@@ -126,7 +132,7 @@ const sha = (s) => createHash('sha256').update(String(s)).digest('hex');
 
 function solRow(r) {
   if (!r) return null;
-  return { ...r, contacts: pj(r.contacts, []), fit: pj(r.fit) };
+  return { ...r, contacts: pj(r.contacts, []), fit: pj(r.fit), ...(r.niches !== undefined ? { niches: pj(r.niches, []) } : {}) };
 }
 
 /**
@@ -139,21 +145,25 @@ export function upsertSolicitation(s) {
   const id = `${s.source}:${s.ext_id}`;
   const prev = d.prepare('SELECT * FROM solicitations WHERE id = ?').get(id);
   const t = now();
+  const m = nicheMatch({ title: s.title, description: s.description ?? prev?.description, naics: s.naics ?? prev?.naics });
   if (!prev) {
-    d.prepare(`INSERT INTO solicitations (id, source, ext_id, number, title, agency, level, region, url, notice_type, posted_at, due_at, naics, set_aside, description, contacts, prefilter, status, first_seen, updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    d.prepare(`INSERT INTO solicitations (id, source, ext_id, number, title, agency, level, region, url, notice_type, posted_at, due_at, naics, set_aside, description, contacts, prefilter, niche_score, niches, status, first_seen, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       id, s.source, String(s.ext_id), s.number ?? null, s.title, s.agency ?? null, s.level ?? null, s.region ?? null, s.url ?? null,
       s.notice_type ?? null, s.posted_at ?? null, s.due_at ?? null, s.naics ?? null, s.set_aside ?? null, s.description ?? null,
-      j(s.contacts || []), s.prefilter ?? 0, s.prefilter > 0 ? 'new' : 'skipped', t, t,
+      j(s.contacts || []), s.prefilter ?? m.score, m.score, j(m.niches), (s.prefilter ?? m.score) > 0 ? 'new' : 'skipped', t, t,
     );
     return 'new';
   }
   const changed = (s.due_at ?? null) !== prev.due_at || ((s.description ?? null) !== null && s.description !== prev.description);
-  if (!changed && prev.title === s.title) return 'same';
+  if (!changed && prev.title === s.title) {
+    if (prev.niche_score == null) d.prepare('UPDATE solicitations SET niche_score = ?, niches = ? WHERE id = ?').run(m.score, j(m.niches), id);
+    return 'same';
+  }
   d.prepare(`UPDATE solicitations SET number = ?, title = ?, agency = ?, url = ?, notice_type = ?, due_at = ?, naics = COALESCE(?, naics), set_aside = COALESCE(?, set_aside),
-      description = COALESCE(?, description), contacts = ?, prefilter = ?, updated_at = ? WHERE id = ?`).run(
+      description = COALESCE(?, description), contacts = ?, prefilter = ?, niche_score = ?, niches = ?, updated_at = ? WHERE id = ?`).run(
     s.number ?? prev.number, s.title, s.agency ?? prev.agency, s.url ?? prev.url, s.notice_type ?? prev.notice_type, s.due_at ?? prev.due_at,
-    s.naics ?? null, s.set_aside ?? null, s.description ?? null, j(s.contacts || pj(prev.contacts, [])), s.prefilter ?? prev.prefilter, t, id,
+    s.naics ?? null, s.set_aside ?? null, s.description ?? null, j(s.contacts || pj(prev.contacts, [])), s.prefilter ?? prev.prefilter, m.score, j(m.niches), t, id,
   );
   return 'updated';
 }
@@ -181,7 +191,18 @@ export function setSolicitation(id, fields) {
 }
 
 /** Open = not past due (or no due date). `q` matches title, agency, number and description. */
-export function searchSolicitations({ q, status, level, source, minFit, open = true, limit = 50, offset = 0, order = 'fit' } = {}) {
+/**
+ * `niche`: 'in' = any of our niches, 'out' = none, or a niche name; anything
+ * else (or 'all') = no niche filter.
+ */
+function nicheWhere(niche, where, args, col = '') {
+  if (!niche || niche === 'all') return;
+  if (niche === 'in') where.push(`${col}niche_score > 0`);
+  else if (niche === 'out') where.push(`COALESCE(${col}niche_score, 0) = 0`);
+  else { where.push(`EXISTS (SELECT 1 FROM json_each(${col}niches) WHERE value = ?)`); args.push(String(niche).slice(0, 80)); }
+}
+
+export function searchSolicitations({ q, status, level, source, minFit, niche, open = true, limit = 50, offset = 0, order = 'fit' } = {}) {
   const where = [];
   const args = [];
   if (q) {
@@ -193,9 +214,10 @@ export function searchSolicitations({ q, status, level, source, minFit, open = t
   if (level) { where.push('level = ?'); args.push(level); }
   if (source) { where.push('source = ?'); args.push(source); }
   if (minFit != null) { where.push('fit_score >= ?'); args.push(Number(minFit)); }
+  nicheWhere(niche, where, args);
   if (open) { where.push("(due_at IS NULL OR due_at >= ?)"); args.push(now().slice(0, 10)); }
-  const ord = order === 'due' ? 'due_at IS NULL, due_at ASC' : order === 'new' ? 'first_seen DESC' : 'fit_score IS NULL, fit_score DESC, prefilter DESC, due_at ASC';
-  const sql = `SELECT id, source, number, title, agency, level, region, url, notice_type, due_at, naics, set_aside, prefilter, status, fit_score, fit, first_seen
+  const ord = order === 'due' ? 'due_at IS NULL, due_at ASC' : order === 'new' ? 'first_seen DESC' : order === 'niche' ? 'niche_score DESC, due_at IS NULL, due_at ASC' : 'fit_score IS NULL, fit_score DESC, niche_score DESC, prefilter DESC, due_at ASC';
+  const sql = `SELECT id, source, number, title, agency, level, region, url, notice_type, due_at, naics, set_aside, prefilter, niche_score, niches, status, fit_score, fit, first_seen
     FROM solicitations ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ${ord} LIMIT ? OFFSET ?`;
   const rows = openDb().prepare(sql).all(...args, Math.min(Number(limit) || 50, 200), Math.max(0, Number(offset) || 0));
   return rows.map(solRow);
@@ -205,6 +227,12 @@ export function searchSolicitations({ q, status, level, source, minFit, open = t
 export function dueFor(status, limit = 5) {
   return openDb().prepare(`SELECT * FROM solicitations WHERE status = ? AND (due_at IS NULL OR due_at >= ?)
     ORDER BY prefilter DESC, due_at IS NULL, due_at ASC LIMIT ?`).all(status, now().slice(0, 10), limit).map(solRow);
+}
+
+/** Open solicitations per niche name, most first. */
+export function nicheCounts() {
+  return openDb().prepare(`SELECT value AS niche, COUNT(*) AS n FROM solicitations, json_each(solicitations.niches)
+    WHERE (due_at IS NULL OR due_at >= ?) GROUP BY value ORDER BY n DESC`).all(now().slice(0, 10));
 }
 
 export function stats() {
@@ -217,6 +245,8 @@ export function stats() {
     by_status: by('status'),
     by_source: by('source'),
     by_level: by('level'),
+    in_niche: d.prepare('SELECT COUNT(*) AS n FROM solicitations WHERE niche_score > 0 AND (due_at IS NULL OR due_at >= ?)').get(today).n,
+    by_niche: Object.fromEntries(nicheCounts().map((r) => [r.niche, r.n])),
     drafts: d.prepare('SELECT COUNT(*) AS n FROM proposals').get().n,
     interventions_open: d.prepare("SELECT COUNT(*) AS n FROM interventions WHERE status = 'open'").get().n,
     last_runs: d.prepare('SELECT job, ok, detail, at FROM runs WHERE id IN (SELECT MAX(id) FROM runs GROUP BY job) ORDER BY job').all().map((r) => ({ ...r, ok: !!r.ok, detail: pj(r.detail, r.detail) })),
@@ -289,15 +319,22 @@ export function queueIntervention(iv) {
   return { id, created: true };
 }
 
-export function listInterventions({ status = 'open', kind, limit = 100 } = {}) {
+export function listInterventions({ status = 'open', kind, niche, limit = 100 } = {}) {
   const where = [];
   const args = [];
   if (status && status !== 'all') { where.push('i.status = ?'); args.push(status); }
   if (kind) { where.push('i.kind = ?'); args.push(kind); }
-  return openDb().prepare(`SELECT i.*, s.title AS solicitation_title, s.agency, s.number, s.fit_score
+  // Cards with no solicitation (source setup) are always in.
+  if (niche && niche !== 'all') {
+    const w = [];
+    nicheWhere(niche, w, args, 's.');
+    where.push(`(i.solicitation_id IS NULL OR ${w[0]})`);
+  }
+  return openDb().prepare(`SELECT i.*, s.title AS solicitation_title, s.agency, s.number, s.fit_score, s.niche_score, s.niches
     FROM interventions i LEFT JOIN solicitations s ON s.id = i.solicitation_id
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-    ORDER BY i.status = 'open' DESC, i.priority DESC, i.due_at IS NULL, i.due_at ASC, i.created_at ASC LIMIT ?`).all(...args, Math.min(Number(limit) || 100, 500));
+    ORDER BY i.status = 'open' DESC, i.priority DESC, i.due_at IS NULL, i.due_at ASC, i.created_at ASC LIMIT ?`).all(...args, Math.min(Number(limit) || 100, 500))
+    .map((r) => ({ ...r, niches: pj(r.niches, []) }));
 }
 
 export function getIntervention(id) {
@@ -349,4 +386,5 @@ export function deleteSession(token) {
 export function _reset() {
   const d = openDb();
   for (const t of ['interventions', 'proposals', 'documents', 'solicitations', 'sessions', 'accounts', 'runs']) d.exec(`DELETE FROM ${t}`);
+  for (const t of ['profile', 'profile_pages', 'profile_pages_fts']) { try { d.exec(`DELETE FROM ${t}`); } catch { /* not created yet */ } }
 }

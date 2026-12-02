@@ -9,6 +9,7 @@ import { ADAPTERS, adapterFor } from './sources/index.js';
 import { parseDigest } from './sources/digest.js';
 import { draftProposal, queueDecision } from './propose.js';
 import { scoreFit } from './fit.js';
+import { buildProfile, loadProfile, rescreen } from './profile.js';
 import { USER_AGENT } from './http.js';
 import {
   documentsFor, dueFor, findFeedTwin, getSolicitation, logRun, openDb, saveDocument, setSolicitation, upsertSolicitation,
@@ -59,6 +60,11 @@ export async function readOne(sol) {
 
 /** Score one solicitation; drafts or asks a person depending on the score. */
 export async function scoreOne(sol, { ai = makeAi() } = {}) {
+  // Out of our niche (the profile changed since it was read): no model call, no card.
+  if (!(sol.niche_score > 0) && sol.niche_score != null) {
+    setSolicitation(sol.id, { status: 'skipped' });
+    return null;
+  }
   const docs = documentsFor(sol.id);
   const fit = await scoreFit(sol, docs, { ai });
   setSolicitation(sol.id, { fit, fit_score: fit.score, status: 'scored' });
@@ -74,7 +80,7 @@ export async function draftOne(sol, { ai = makeAi() } = {}) {
 
 /** Solicitations scored high enough by a model, not drafted yet. */
 function readyToDraft(limit) {
-  return openDb().prepare(`SELECT id FROM solicitations WHERE status = 'scored' AND fit_score >= ? AND json_extract(fit, '$.method') = 'ai'
+  return openDb().prepare(`SELECT id FROM solicitations WHERE status = 'scored' AND fit_score >= ? AND json_extract(fit, '$.method') = 'ai' AND niche_score > 0
     AND (due_at IS NULL OR due_at >= ?) ORDER BY fit_score DESC, due_at ASC LIMIT ?`).all(DRAFT_MIN(), new Date().toISOString().slice(0, 10), limit).map((r) => getSolicitation(r.id));
 }
 
@@ -95,11 +101,27 @@ export async function workTick({ read = 3, score = 1, draft = 1 } = {}) {
   return done;
 }
 
+/** Load the saved niche profile; give solicitations saved before 0.2.0 their niche match. */
+export function bootProfile() {
+  const p = loadProfile();
+  const missing = openDb().prepare('SELECT COUNT(*) AS n FROM solicitations WHERE niche_score IS NULL').get().n;
+  if (missing) rescreen(p);
+  return p;
+}
+
+/** Re-read the bidder's website when the profile is older than PROFILE_EVERY (or was never read). */
+export async function profileTick() {
+  const domain = process.env.PROFILE_DOMAIN || 'profullstack.com';
+  if (process.env.PROFILE_DISABLED === '1' || !domain) return { skipped: 'disabled' };
+  return buildProfile(domain, { maxPages: Number(process.env.PROFILE_MAX_PAGES || 40) });
+}
+
 let daemon = null;
 
 /** Start the scheduled updater (ingest every 6 h per source, work loop every minute). */
 export function startDaemon() {
   if (daemon || process.env.DAEMON_DISABLED === '1') return daemon;
+  bootProfile();
   daemon = createDaemon({
     name: 'gov-contracts',
     store: sqliteStore(openDb(), { prefix: 'daemon' }),
@@ -111,6 +133,7 @@ export function startDaemon() {
     daemon.job({ name: `ingest-${name}`, every: a.every, staleAfter: '1d', run: () => ingestSource(name) });
   }
   daemon.job({ name: 'work', every: process.env.WORK_EVERY || '1m', staleAfter: '2h', run: () => workTick() });
+  daemon.job({ name: 'profile', every: process.env.PROFILE_EVERY || '7d', staleAfter: '14d', run: () => profileTick() });
   daemon.start();
   return daemon;
 }

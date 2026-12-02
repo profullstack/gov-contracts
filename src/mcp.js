@@ -11,8 +11,9 @@ import { bearerIsOperator } from './auth.js';
 import { listSources } from './sources/index.js';
 import { publicSolicitation, startDraft } from './service.js';
 import { ingestDigest } from './pipeline.js';
+import { applyPages, buildProfile, crawlRunning, getProfile, rescreen, saveProfile, searchPages } from './profile.js';
 import {
-  documentsFor, getProposal, getSolicitation, latestProposal, listInterventions, resolveIntervention, searchSolicitations, stats,
+  documentsFor, getProposal, getSolicitation, latestProposal, listInterventions, nicheCounts, resolveIntervention, searchSolicitations, stats,
 } from './store.js';
 import { VERSION } from './version.js';
 
@@ -23,6 +24,7 @@ const NEED_KEY = 'Operator tool: send the gov-contracts operator key as "Authori
 export const TOOL_NAMES = [
   'search_solicitations', 'get_solicitation', 'list_sources', 'stats',
   'list_interventions', 'get_proposal', 'resolve_intervention', 'draft_proposal', 'ingest_digest',
+  'get_profile', 'search_profile_pages', 'crawl_profile', 'update_profile',
 ];
 
 export function buildMcpServer({ isOperator = false } = {}) {
@@ -44,13 +46,13 @@ export function buildMcpServer({ isOperator = false } = {}) {
   };
 
   server.registerTool('search_solicitations', {
-    description: 'Open government solicitations. Filter by keyword, level (federal|state|county|city) and source (sam|lacounty|digest). Ordered by fit (operators) or due date.',
+    description: 'Open government solicitations. Filter by keyword, level (federal|state|county|city), source (sam|lacounty|digest) and niche ("in" = any of our niches, the default; a niche name from get_profile; "out"; "all"). Ordered by fit (operators) or due date.',
     inputSchema: {
       q: z.string().optional(), level: z.enum(['federal', 'state', 'county', 'city']).optional(), source: z.enum(['sam', 'lacounty', 'digest']).optional(),
-      order: z.enum(['fit', 'due', 'new']).optional(), limit: z.number().int().min(1).max(100).optional(),
+      niche: z.string().max(80).optional(), order: z.enum(['fit', 'due', 'new', 'niche']).optional(), limit: z.number().int().min(1).max(100).optional(),
     },
     annotations: { readOnlyHint: true },
-  }, pub(({ q, level, source, order, limit }) => searchSolicitations({ q, level, source, order: order || (isOperator ? 'fit' : 'due'), limit: limit || 25 }).map((s) => publicSolicitation(s, isOperator))));
+  }, pub(({ q, level, source, niche, order, limit }) => searchSolicitations({ q, level, source, niche: niche || 'in', order: order || (isOperator ? 'fit' : 'due'), limit: limit || 25 }).map((s) => publicSolicitation(s, isOperator))));
 
   server.registerTool('get_solicitation', {
     description: 'One solicitation by id (e.g. "sam:<notice id>", "lacounty:50629"), with the documents read for it.',
@@ -73,9 +75,9 @@ export function buildMcpServer({ isOperator = false } = {}) {
 
   server.registerTool('list_interventions', {
     description: 'Operator: the human intervention queue (cards a person must work).',
-    inputSchema: { status: z.enum(['open', 'done', 'dismissed', 'all']).optional(), kind: z.string().optional() },
+    inputSchema: { status: z.enum(['open', 'done', 'dismissed', 'all']).optional(), kind: z.string().optional(), niche: z.string().max(80).optional().describe('"in" (default), a niche name, "out" or "all"') },
     annotations: { readOnlyHint: true },
-  }, op(({ status, kind }) => listInterventions({ status: status || 'open', kind }).map(({ copy_text, ...iv }) => ({ ...iv, has_copy_text: !!copy_text }))));
+  }, op(({ status, kind, niche }) => listInterventions({ status: status || 'open', kind, niche: niche || 'in' }).map(({ copy_text, ...iv }) => ({ ...iv, has_copy_text: !!copy_text }))));
 
   server.registerTool('get_proposal', {
     description: 'Operator: a proposal draft (markdown) by proposal id, or the latest for a solicitation id.',
@@ -105,6 +107,46 @@ export function buildMcpServer({ isOperator = false } = {}) {
     description: 'Operator: add every solicitation listed in a forwarded bid digest (plain text). Links in it are ignored.',
     inputSchema: { text: z.string().max(200_000) },
   }, op(({ text: body }) => ingestDigest(body)));
+
+  server.registerTool('get_profile', {
+    description: "The bidder's niche profile, read from its own website: niches with keywords, NAICS codes, what is never a fit, and how many open bids fall in each niche. Bids are filtered by it.",
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  }, pub(() => ({ ...getProfile(), crawling: crawlRunning(), niche_counts: nicheCounts() })));
+
+  server.registerTool('search_profile_pages', {
+    description: "Full-text search over the bidder's indexed website pages (evidence for a capability claim in a proposal).",
+    inputSchema: { q: z.string().max(200), limit: z.number().int().min(1).max(50).optional() },
+    annotations: { readOnlyHint: true },
+  }, pub(({ q, limit }) => searchPages(q, { limit })));
+
+  server.registerTool('crawl_profile', {
+    description: "Operator: re-read a website (c0mpute crawl.fetch first, direct fallback), derive the niches with a model and re-screen every open bid. Runs in the background; poll get_profile. Pass pages instead to use pages you already read.",
+    inputSchema: {
+      domain: z.string().max(253),
+      max_pages: z.number().int().min(1).max(200).optional(),
+      pages: z.array(z.object({ url: z.string(), title: z.string().optional(), description: z.string().optional(), headings: z.array(z.string()).optional(), text: z.string().optional(), via: z.string().optional() })).max(200).optional(),
+    },
+  }, op(async ({ domain, max_pages, pages }) => {
+    if (pages?.length) return applyPages(domain, pages);
+    if (crawlRunning()) return { status: 'already running', domain: crawlRunning() };
+    buildProfile(domain, { maxPages: max_pages }).catch((e) => console.error('profile crawl failed', String(e?.message || e).slice(0, 200)));
+    return { status: 'crawling', domain };
+  }));
+
+  server.registerTool('update_profile', {
+    description: 'Operator: edit the niche profile (niches [{name, keywords, enabled}], naics, negative_keywords, not_a_fit, summary) and re-screen open bids.',
+    inputSchema: {
+      niches: z.array(z.object({ name: z.string(), keywords: z.array(z.string()), enabled: z.boolean().optional() })).max(20).optional(),
+      naics: z.array(z.string()).max(20).optional(), negative_keywords: z.array(z.string()).max(120).optional(),
+      not_a_fit: z.array(z.string()).max(12).optional(), summary: z.string().max(1500).optional(),
+    },
+  }, op((edits) => {
+    const cur = getProfile();
+    const clean = Object.fromEntries(Object.entries(edits).filter(([, v]) => v !== undefined));
+    const p = saveProfile({ ...cur, ...clean, source: cur.source?.startsWith('site:') && !cur.source.endsWith('+edited') ? `${cur.source}+edited` : cur.source });
+    return { profile: p, screened: rescreen(p) };
+  }));
 
   return server;
 }

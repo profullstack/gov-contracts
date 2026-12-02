@@ -8,65 +8,18 @@
  * score stands in, marked as such.
  */
 import { z } from 'zod';
+import { activeProfile, nicheMatch, profileBrief } from './niche.js';
 
-/** Profullstack's capabilities (niche focus: software, security, automation, hardware rental). */
-export const PROFILE = {
-  company: 'Profullstack, Inc.',
-  summary:
-    'Profullstack builds and operates custom software, web/mobile apps, APIs and AI agents; runs security work (vulnerability scanning, pentest support, threat monitoring via ThreatCrush); automates business processes (workflow and agentic automation, data pipelines, integrations); and rents compute (GPU and server capacity on the c0mpute network). Small business, California based, remote delivery.',
-  capabilities: [
-    'Custom software development (web, mobile, PWA, desktop), API and integration work',
-    'Case management, permitting, CRM and workflow systems: build, configure, integrate, migrate',
-    'Cybersecurity: vulnerability assessment, application security review, monitoring, incident response support',
-    'Automation: business process automation, AI agents, data pipelines, document processing',
-    'Cloud and hosting operations, DevOps, software maintenance and support',
-    'Hardware and compute rental: GPU and server capacity, on-demand',
-  ],
-  naics: ['541511', '541512', '541513', '541519', '518210', '541690', '541715', '532420'],
-  not_a_fit: [
-    'construction, facilities, janitorial, landscaping, food, vehicles, medical or clinical services',
-    'physical goods resale that requires an authorized manufacturer reseller agreement the bidder does not hold',
-    'staffing-only contracts requiring on-site cleared personnel',
-  ],
-};
-
-const STRONG = [
-  'software', 'saas', 'application development', 'app development', 'web application', 'mobile app', 'mobile application', 'apis?', 'system integration', 'integrations?',
-  'cybersecurity', 'cyber security', 'information security', 'penetration test(ing)?', 'pentest', 'vulnerability', 'security assessment', 'web application firewall', 'siem',
-  'automation', 'artificial intelligence', 'ai', 'machine learning', 'data analytics', 'data platform', 'chatbot',
-  'case management', 'permit(ting)? (management|system|software)', 'crm', 'licensing system', 'workflow',
-  'it services', 'information technology', 'it modernization', 'systems integrator', 'solutions integrator', 'devops', 'cloud', 'hosting', 'website', 'web portal',
-  'gpu', 'high performance computing', 'hpc', 'servicenow', 'erp', 'it support',
-];
-const WEAK = ['computer', 'servers?', 'storage', 'network(ing)?', 'license', 'subscription', 'digital', 'database', 'technology', 'it'];
-const NEGATIVE = [
-  'construction', 'janitorial', 'custodial', 'landscap\\w*', 'roofing', 'paving', 'hvac', 'plumbing', 'electrical contractor', 'food', 'catering',
-  'vehicles?', 'tires', 'fuel', 'uniforms?', 'medical supplies', 'pharmacy', 'gift cards?', 'furniture', 'printing', 'asphalt', 'concrete',
-  'valves?', 'gaskets?', 'ammunition', 'aircraft parts', 'nsn', 'repair parts', 'dredging', 'demolition', 'mowing', 'towing', 'airplane', 'aircraft maintenance',
-  'transportation services', 'bus', 'housing', 'polygraph', 'psychiatric', 'psychological', 'sewing', 'water well', 'architectural', 'engineering services',
-];
-const rx = (words) => words.map((w) => new RegExp(`\\b${w}\\b`, 'i'));
-const STRONG_RX = rx(STRONG);
-const WEAK_RX = rx(WEAK);
-const NEGATIVE_RX = rx(NEGATIVE);
+/** The active niche profile (niche.js; derived from the bidder's website by profile.js). */
+export const PROFILE = new Proxy({}, { get: (_, k) => activeProfile()[k] });
 
 /**
- * 0 = skip, higher = more likely a fit. Cheap and deterministic, whole words only.
- * Nothing passes without a strong keyword or one of our NAICS codes.
+ * 0 = skip, higher = more likely a fit. Cheap and deterministic, whole words
+ * only, against the active niche profile. Nothing passes without a niche
+ * keyword in the title or one of our NAICS codes.
  */
-export function prefilter({ title = '', description = '', naics = '' } = {}) {
-  const head = String(title);
-  const body = String(description).slice(0, 1500);
-  const n = String(naics || '');
-  const naicsHit = PROFILE.naics.some((c) => n.includes(c)) ? 4 : /^54151|^5182/.test(n) ? 3 : 0;
-  const strongTitle = STRONG_RX.filter((r) => r.test(head)).length;
-  const weakTitle = WEAK_RX.filter((r) => r.test(head)).length;
-  const strongBody = STRONG_RX.filter((r) => !r.test(head) && r.test(body)).length;
-  // Long notices carry boilerplate ("cloud", "workflow"): the body only counts when the title is about tech too.
-  if (!strongTitle && !naicsHit && !(strongBody && weakTitle)) return 0;
-  let score = strongTitle * 4 + strongBody * 2 + weakTitle + naicsHit;
-  score -= NEGATIVE_RX.filter((r) => r.test(head)).length * 5;
-  return Math.max(0, Math.min(score, 30));
+export function prefilter(sol = {}, profile = activeProfile()) {
+  return nicheMatch(sol, profile).score;
 }
 
 export const FitSchema = z.object({
@@ -81,12 +34,8 @@ export const FitSchema = z.object({
   set_aside_ok: z.boolean().nullable().default(null),
 });
 
-const SYSTEM = `You are a capture manager deciding whether a small company should bid on a government solicitation.
-Company profile:
-${PROFILE.summary}
-Capabilities:
-- ${PROFILE.capabilities.join('\n- ')}
-Not a fit: ${PROFILE.not_a_fit.join('; ')}.
+const system = () => `You are a capture manager deciding whether a small company should bid on a government solicitation.
+${profileBrief()}
 Read the solicitation and documents. Be strict. Renewing or reselling a named product's licenses or maintenance needs an authorized reseller: score those under 40. Score 70+ only when the work is clearly something the company does and it can legally bid (set-asides, reseller authorizations, clearances, on-site requirements).
 List the mandatory requirements, every form or certification the buyer requires (ONLY names written in the text; never invent form names or numbers), and any vendor registration needed to bid (for example SAM.gov UEI, Cal eProcure supplier ID, the county's own vendor portal).
 Answer with JSON only.`;
@@ -161,7 +110,7 @@ export async function scoreFit(sol, docs, { ai, timeoutMs } = {}) {
   if (!ai) return keywordFit(sol);
   try {
     const r = await ai.generateObject({
-      system: SYSTEM,
+      system: system(),
       user: fitPrompt(sol, docs),
       schema: FitSchema,
       jsonSchema: z.toJSONSchema(FitSchema),
