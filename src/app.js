@@ -6,8 +6,9 @@ import { SITE, me, mountAuth, operator } from './auth.js';
 import { aiStatus } from './ai.js';
 import { handleMcp, TOOL_NAMES } from './mcp.js';
 import {
-  ICON, MANIFEST, SW, docsPage, homePage, messagePage, profilePage, proposalPage, queuePage, solicitationPage, solicitationsPage, submissionPage, submissionsPage,
+  ICON, MANIFEST, SW, docsPage, homePage, messagePage, profilePage, proposalPage, queuePage, solicitationPage, solicitationsPage, submissionPage, submissionState, submissionsPage,
 } from './pages.js';
+import { streamSSE } from 'hono/streaming';
 import { applyPages, buildProfile, crawlRunning, getProfile, pagesFor, rescreen, saveProfile, searchPages } from './profile.js';
 import { NICHE_LIBRARY } from './niche.js';
 import { markdownToPdf } from './pdf.js';
@@ -17,7 +18,7 @@ import { publicSolicitation, startDraft } from './service.js';
 import { listSources } from './sources/index.js';
 import {
   documentsFor, failInterruptedSubmissions, getIntervention, getProposal, getSolicitation, getSubmission, latestProposal, latestSubmission, latestSubmissionsFor,
-  listInterventions, listRegistrations, listSubmissions, logRun, nicheCounts, openDb, resolveIntervention, searchSolicitations, stats,
+  listInterventions, listRegistrations, listSubmissions, logRun, nicheCounts, openDb, resolveIntervention, searchSolicitations, stats, submissionEvents,
 } from './store.js';
 import { HUMAN_ONLY, NEEDS_AUTHORIZATION } from './safety.js';
 import { VERSION } from './version.js';
@@ -172,6 +173,55 @@ app.get('/submissions/:id', async (c) => {
     });
   }
   return html(c, submissionPage({ b, s, account: op }));
+});
+
+/* Live updates: Server-Sent Events from the run itself (state on every change, each agent step). */
+app.get('/submissions/:id/events', async (c) => {
+  if (!operator(c)) return c.text('operators only', 401);
+  const id = c.req.param('id');
+  if (!getSubmission(id)) return c.text('not found', 404);
+  c.header('cache-control', 'no-cache, no-transform');
+  c.header('x-accel-buffering', 'no');
+  return streamSSE(c, async (stream) => {
+    const queue = [];
+    let wake = null;
+    const push = (m) => { queue.push(m); wake?.(); };
+    const onEvent = (m) => push(m.type === 'step' ? { event: 'step', data: { step: m.step } } : { event: 'state', data: { state: submissionState(getSubmission(id)) } });
+    submissionEvents.on(id, onEvent);
+    let open = true;
+    stream.onAbort(() => { open = false; wake?.(); });
+    try {
+      await stream.writeSSE({ event: 'state', data: JSON.stringify({ state: submissionState(getSubmission(id)) }) });
+      let lastState = 0;
+      while (open) {
+        if (!queue.length) await new Promise((r) => { wake = r; setTimeout(r, 15_000); });
+        wake = null;
+        if (!queue.length) { await stream.writeSSE({ event: 'ping', data: '{}' }); continue; }
+        // Collapse a burst of state changes into one (screenshots are large).
+        const batch = queue.splice(0);
+        const states = batch.filter((m) => m.event === 'state');
+        for (const m of batch.filter((x) => x.event === 'step')) await stream.writeSSE({ event: 'step', data: JSON.stringify(m.data) });
+        if (states.length) {
+          const wait = 400 - (Date.now() - lastState);
+          if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+          lastState = Date.now();
+          const st = submissionState(getSubmission(id));
+          await stream.writeSSE({ event: 'state', data: JSON.stringify({ state: st }) });
+          if (['submitted', 'failed', 'cancelled'].includes(st.status)) break;
+        }
+      }
+    } finally {
+      submissionEvents.off(id, onEvent);
+    }
+  });
+});
+
+app.get('/submissions/:id/state', (c) => {
+  if (!operator(c)) return c.json({ error: { code: 'operator_only' } }, 401);
+  const b = getSubmission(c.req.param('id'));
+  if (!b) return c.json({ error: { code: 'not_found' } }, 404);
+  c.header('cache-control', 'no-store');
+  return c.json({ state: submissionState(b), steps: (b.log || []).slice(-40) });
 });
 
 app.post('/submissions/:id/continue', async (c) => {

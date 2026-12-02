@@ -306,28 +306,108 @@ ${pages.length ? `<h2>Pages read</h2><ul>${pages.slice(0, 60).map((x) => `<li><a
   return layout({ title: 'Our niches · gov.procurement', description: 'The niches bids are filtered by, read from our own website.', path: '/profile', signedIn }, body);
 }
 
+/** What the live submission page needs (no secrets; the take-over link is operator-only and this page is too). */
+export function submissionState(b) {
+  return {
+    id: b.id, status: b.status, label: SUB_LABEL[b.status] || b.status, confirmation: b.confirmation, error: b.error,
+    human_reason: b.human_reason, watch_url: b.watch_url, takeover_url: b.takeover_url, price: b.price,
+    has_pdf: !!b.final_markdown, shot: b.shot || null, updated_at: b.updated_at,
+  };
+}
+
+/**
+ * The submission, live: rendered once, then a Server-Sent Events stream
+ * (/submissions/:id/events) patches status, price, the hand-off card, the
+ * browser screenshot and the step list in place. If the stream goes quiet
+ * (a proxy buffering it), it falls back to fetching the state JSON. No reloads.
+ */
 export async function submissionPage({ b, s, account }) {
-  const live = !['submitted', 'failed', 'cancelled'].includes(b.status);
-  const price = b.price ? `$${h(Number(b.price.total).toLocaleString('en-US'))} <span class="note">(${h(b.price.set_by)})</span>` : 'pricing...';
-  const steps = (b.log || []).slice(-80).reverse();
-  const body = `<p class="note"><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a> / <a href="/submissions">submissions</a></p>
-<h1>${h(SUB_LABEL[b.status] || b.status)}${b.confirmation ? `: ${h(b.confirmation)}` : ''}</h1>
+  const json = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
+  const body = `<style>
+#sub-live{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--mute);margin-right:6px;vertical-align:middle}
+#sub-live.on{background:var(--ok);box-shadow:0 0 0 0 var(--ok);animation:pulse 1.6s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 60%,transparent)}100%{box-shadow:0 0 0 10px transparent}}
+#sub-steps tr.new{animation:flash 1.2s ease-out}@keyframes flash{from{background:color-mix(in srgb,var(--acc) 25%,transparent)}to{background:transparent}}
+#sub-shot{max-width:100%;border:1px solid var(--line);border-radius:10px;display:block}
+.sub-grid{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}@media(min-width:980px){.sub-grid{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}}
+</style>
+<p class="note"><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a> / <a href="/submissions">submissions</a></p>
+<h1><span id="sub-live" title="live"></span><span id="sub-title"></span></h1>
+<p class="note" id="sub-ago"></p>
 <table><tbody>
 <tr><th>Solicitation</th><td>${h(s.title)} · ${h(s.agency || '')} · due ${h(s.due_at || 'n/a')}</td></tr>
-<tr><th>Price</th><td>${price}</td></tr>
+<tr><th>Price</th><td id="sub-price"></td></tr>
 <tr><th>Authorized</th><td>${h(b.authorized_by)} at ${h(b.authorized_at.slice(0, 16).replace('T', ' '))} UTC</td></tr>
-${b.watch_url && live ? `<tr><th>Browser</th><td><a class="btn" href="${h(b.watch_url)}" target="_blank" rel="noopener">Watch live</a> <a class="btn" href="${h(b.takeover_url)}" target="_blank" rel="noopener">Take over</a></td></tr>` : ''}
-${b.error ? `<tr><th>Error</th><td class="err">${h(b.error)}</td></tr>` : ''}
+<tr id="sub-browser-row" hidden><th>Browser</th><td><a class="btn" id="sub-watch" target="_blank" rel="noopener">Watch live</a> <a class="btn" id="sub-take" target="_blank" rel="noopener">Take over</a></td></tr>
+<tr id="sub-error-row" hidden><th>Error</th><td class="err" id="sub-error"></td></tr>
 </tbody></table>
-${b.status === 'waiting_human' ? `<div class="card"><div class="eyebrow">The agent needs you</div><p>${h(b.human_reason)}</p>
-<p><a class="btn primary" href="${h(b.takeover_url)}" target="_blank" rel="noopener">Open the live browser</a></p>
-<form method="post" action="/submissions/${h(b.id)}/continue" class="row"><input type="text" name="note" placeholder="Anything the agent should know (a code, an answer)" aria-label="Note" style="flex:1;min-width:220px"><button class="primary">Continue</button></form></div>` : ''}
-<div class="row">${live ? `<form method="post" action="/submissions/${h(b.id)}/cancel"><button>Cancel</button></form>` : b.status === 'submitted' ? '' : `<form method="post" action="/s/${encodeURIComponent(s.id)}/submit"><button class="primary">Submit again</button></form>`}
-${b.final_markdown ? `<a class="btn" href="/submissions/${h(b.id)}.pdf">Proposal PDF</a>` : ''}</div>
-${b.shot ? `<h2>Last screen</h2><img alt="Last browser screen" style="max-width:100%;border:1px solid var(--line);border-radius:10px" src="data:image/jpeg;base64,${h(b.shot)}">` : ''}
-<h2>Steps</h2>
-<div class="tw"><table><thead><tr><th>Time</th><th>Stage</th><th>What</th></tr></thead><tbody>${steps.map((e) => `<tr><td class="note">${h(String(e.at).slice(11, 19))}</td><td>${h(e.stage || '')}</td><td>${h(e.action ? `${e.action}${e.i != null ? ` [${e.i}]` : ''}: ` : '')}${h(e.result || '')}${e.thought ? `<div class="note">${h(e.thought)}</div>` : ''}</td></tr>`).join('') || '<tr><td colspan="3" class="note">Starting...</td></tr>'}</tbody></table></div>
-${live ? '<script>setTimeout(()=>location.reload(),5000)</script>' : ''}`;
+<div class="card" id="sub-human" hidden><div class="eyebrow">The agent needs you</div><p id="sub-human-reason"></p>
+<p><a class="btn primary" id="sub-human-open" target="_blank" rel="noopener">Open the live browser</a></p>
+<form id="sub-continue" class="row"><input type="text" name="note" placeholder="Anything the agent should know (a code, an answer)" aria-label="Note" style="flex:1;min-width:220px"><button class="primary">Continue</button></form></div>
+<div class="row" id="sub-actions">
+<button type="button" id="sub-cancel" hidden>Cancel</button>
+<form method="post" action="/s/${encodeURIComponent(s.id)}/submit" id="sub-again" hidden><button class="primary">Submit again</button></form>
+<a class="btn" id="sub-pdf" href="/submissions/${h(b.id)}.pdf" hidden>Proposal PDF</a></div>
+<div class="sub-grid">
+<div><h2>Browser</h2><img id="sub-shot" alt="The agent's browser" hidden><p class="note" id="sub-noshot">The browser's screen appears here once the agent opens it.</p></div>
+<div><h2>Steps</h2><div class="tw"><table><thead><tr><th>Time</th><th>Stage</th><th>What</th></tr></thead><tbody id="sub-steps"></tbody></table></div></div>
+</div>
+<script>
+(() => {
+  const ID = ${json(b.id)};
+  let st = ${json(submissionState(b))};
+  const steps = ${json((b.log || []).slice(-120))};
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const DONE = ['submitted', 'failed', 'cancelled'];
+  let lastMsg = Date.now();
+  let seen = steps.length ? steps[steps.length - 1].at : '';
+  const row = (e, fresh) => {
+    const tr = document.createElement('tr');
+    if (fresh) tr.className = 'new';
+    tr.innerHTML = '<td class="note">' + esc(String(e.at).slice(11, 19)) + '</td><td>' + esc(e.stage || '') + '</td><td>' + esc(e.action ? e.action + (e.i != null ? ' [' + e.i + ']' : '') + ': ' : '') + esc(e.result || '') + (e.thought ? '<div class="note">' + esc(e.thought) + '</div>' : '') + '</td>';
+    $('sub-steps').prepend(tr);
+  };
+  const render = () => {
+    const live = !DONE.includes(st.status);
+    $('sub-live').className = live ? 'on' : '';
+    $('sub-title').textContent = st.label + (st.confirmation ? ': ' + st.confirmation : '');
+    document.title = st.label + ' · ' + ${json(s.title)};
+    $('sub-price').innerHTML = st.price ? '$' + esc(Number(st.price.total).toLocaleString('en-US')) + ' <span class="note">(' + esc(st.price.set_by) + ')</span>' : '<span class="note">pricing...</span>';
+    $('sub-browser-row').hidden = !(st.watch_url && live);
+    if (st.watch_url) { $('sub-watch').href = st.watch_url; $('sub-take').href = st.takeover_url; $('sub-human-open').href = st.takeover_url; }
+    $('sub-error-row').hidden = !st.error; $('sub-error').textContent = st.error || '';
+    $('sub-human').hidden = st.status !== 'waiting_human'; $('sub-human-reason').textContent = st.human_reason || '';
+    $('sub-cancel').hidden = !live; $('sub-again').hidden = live || st.status === 'submitted'; $('sub-pdf').hidden = !st.has_pdf;
+    if (st.shot) { $('sub-shot').src = 'data:image/jpeg;base64,' + st.shot; $('sub-shot').hidden = false; $('sub-noshot').hidden = true; }
+  };
+  const tick = () => { const s = Math.round((Date.now() - Date.parse(st.updated_at)) / 1000); $('sub-ago').textContent = DONE.includes(st.status) ? '' : 'last activity ' + (s < 2 ? 'just now' : s + ' s ago'); };
+  steps.forEach((e) => row(e, false));
+  if (!steps.length) $('sub-steps').innerHTML = '<tr id="sub-empty"><td colspan="3" class="note">Starting...</td></tr>';
+  render(); tick(); setInterval(tick, 1000);
+  const apply = (m) => {
+    lastMsg = Date.now();
+    if (m.type === 'state') { st = m.state; render(); }
+    if (m.type === 'step') { if (m.step.at <= seen) return; seen = m.step.at; $('sub-empty')?.remove(); row(m.step, true); st.updated_at = m.step.at; }
+  };
+  const post = (path, body) => fetch('/api/v1/submissions/' + ID + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}), credentials: 'same-origin' });
+  $('sub-continue').addEventListener('submit', (ev) => { ev.preventDefault(); const f = ev.target; post('/continue', { note: f.note.value }); f.note.value = ''; f.querySelector('button').textContent = 'Sent'; setTimeout(() => { f.querySelector('button').textContent = 'Continue'; }, 2000); });
+  $('sub-cancel').addEventListener('click', () => post('/cancel'));
+  if (DONE.includes(st.status)) return;
+  const es = new EventSource('/submissions/' + ID + '/events');
+  for (const t of ['state', 'step']) es.addEventListener(t, (ev) => apply({ type: t, ...JSON.parse(ev.data) }));
+  es.addEventListener('ping', () => { lastMsg = Date.now(); });
+  // Fallback when a proxy buffers the stream: fetch the state, still no reload.
+  setInterval(async () => {
+    if (Date.now() - lastMsg < 8000 || DONE.includes(st.status)) return;
+    const r = await fetch('/submissions/' + ID + '/state', { credentials: 'same-origin' }).catch(() => null);
+    if (!r?.ok) return;
+    const j = await r.json();
+    for (const e of j.steps) apply({ type: 'step', step: e });
+    apply({ type: 'state', state: j.state });
+  }, 4000);
+})();
+</script>`;
   return layout({ title: `Submission: ${s.title}`, description: 'Agent submission', path: `/submissions/${b.id}`, signedIn: account }, body);
 }
 

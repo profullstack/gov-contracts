@@ -5,6 +5,7 @@
  * snapshotted and restored on redeploy or failover.
  */
 import { DatabaseSync } from 'node:sqlite';
+import { EventEmitter } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -419,11 +420,16 @@ export function latestSubmissionsFor(ids) {
   const rows = openDb().prepare(`SELECT id, solicitation_id, status, confirmation, created_at FROM submissions WHERE solicitation_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at`).all(...ids);
   return Object.fromEntries(rows.map((r) => [r.solicitation_id, r]));
 }
+/** Live updates for /submissions/:id/events: 'change' (fields) and 'step' (one log entry), per submission id. */
+export const submissionEvents = new EventEmitter();
+submissionEvents.setMaxListeners(200);
+
 export function setSubmission(id, fields) {
   const keys = Object.keys(fields).filter((k) => SUB_FIELDS.includes(k));
   if (!keys.length) return getSubmission(id);
   const vals = keys.map((k) => (k === 'price' ? j(fields[k]) : fields[k] ?? null));
   openDb().prepare(`UPDATE submissions SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...vals, now(), id);
+  submissionEvents.emit(id, { type: 'change', fields: Object.fromEntries(keys.map((k) => [k, fields[k] ?? null])) });
   return getSubmission(id);
 }
 /** Append one agent step (kept to the last 400). */
@@ -432,8 +438,10 @@ export function logSubmission(id, entry) {
   const r = d.prepare('SELECT log FROM submissions WHERE id = ?').get(id);
   if (!r) return;
   const log = pj(r.log, []);
-  log.push({ at: now(), ...entry });
+  const e = { at: now(), ...entry };
+  log.push(e);
   d.prepare('UPDATE submissions SET log = ?, updated_at = ? WHERE id = ?').run(j(log.slice(-400)), now(), id);
+  submissionEvents.emit(id, { type: 'step', step: e });
 }
 /** On boot: a run the process was in the middle of cannot continue. */
 export function failInterruptedSubmissions() {

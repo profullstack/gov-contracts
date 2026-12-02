@@ -54,7 +54,7 @@ const OBSERVE = String.raw`(() => {
       if (el.disabled) e.disabled = true;
       out.push(e);
     }
-    texts.push((doc.body ? doc.body.innerText : '').slice(0, depth ? 1500 : 3500));
+    texts.push((doc.body ? doc.body.innerText : '').slice(0, depth ? 3000 : 14000));
     for (const f of doc.querySelectorAll('iframe,frame')) {
       try { const r = f.getBoundingClientRect(); if (f.contentDocument) walk(f.contentDocument, ox + r.left, oy + r.top, depth + 1); } catch (e) {}
     }
@@ -70,17 +70,59 @@ const OBSERVE = String.raw`(() => {
     return find(document, 0, 0);
   };
   const captcha = !!document.querySelector('iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="turnstile"],.g-recaptcha,.h-captcha,.cf-turnstile');
-  return { url: location.href, title: document.title, elements: out, text: texts.join('\n---\n').replace(/\n{3,}/g, '\n\n'), captcha };
+  return { url: location.href, title: document.title, elements: out, text: texts.join('\n---\n').replace(/\n{3,}/g, '\n\n'), captcha, pdf: document.contentType === 'application/pdf' || !!document.querySelector('embed[type="application/pdf"]') };
 })()`;
+
+const pdfCache = new Map();
+
+/**
+ * Chrome's PDF viewer has no DOM text, so an RFP PDF looks blank to the agent.
+ * Read it ourselves: GET the same public URL (https, public address, 8 MB, 45 s)
+ * and extract the text. Cached per URL.
+ */
+export async function pdfPageText(url) {
+  if (pdfCache.has(url)) return pdfCache.get(url);
+  const u = new URL(url);
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+  const { lookup } = await import('node:dns/promises');
+  const { isPublicAddress } = await import('@profullstack/scraper-daemon');
+  const addrs = await lookup(u.hostname, { all: true });
+  if (!addrs.length || !addrs.every((a) => isPublicAddress(a.address))) throw new Error('not a public address');
+  const res = await fetch(u, { signal: AbortSignal.timeout(45_000), headers: { 'user-agent': 'Mozilla/5.0 (gov-contracts agent; reading an RFP PDF)' } });
+  if (!res.ok) throw new Error(`${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > 8_000_000) throw new Error('PDF too large');
+  const { pdfText } = await import('./http.js');
+  const text = await pdfText(buf, 30_000);
+  pdfCache.set(url, text);
+  return text;
+}
+
+/** The same PDF fetched by the browser itself (its cookies, past bot walls), text extracted here. */
+export async function pdfInBrowser(page, url) {
+  if (pdfCache.has(url)) return pdfCache.get(url);
+  const b64 = await evaluate(page, `(async () => { const r = await fetch(${JSON.stringify(url)}, { credentials: 'include' }); if (!r.ok) throw new Error('HTTP ' + r.status); const b = new Uint8Array(await r.arrayBuffer()); if (b.length > 8000000) throw new Error('PDF too large'); let s = ''; for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode.apply(null, b.subarray(i, i + 32768)); return btoa(s); })()`);
+  const buf = Buffer.from(String(b64 || ''), 'base64');
+  if (buf.subarray(0, 4).toString() !== '%PDF') throw new Error('not a PDF');
+  const { pdfText } = await import('./http.js');
+  const text = await pdfText(buf, 30_000);
+  pdfCache.set(url, text);
+  return text;
+}
 
 export async function observe(page, redact = (s) => s) {
   const o = await evaluate(page, OBSERVE);
   const clean = (v) => (typeof v === 'string' ? redact(v) : v);
+  let text = o.text;
+  if (o.pdf || /\.pdf($|\?)|showpublisheddocument/i.test(o.url)) {
+    const t = await pdfInBrowser(page, o.url).catch(() => pdfPageText(o.url)).catch((e) => `(could not read this PDF: ${e.message})`);
+    if (t) text = `[This page is a PDF document. Its text, read for you:]\n${t}`;
+  }
   return {
     url: o.url,
     title: clean(o.title),
     captcha: o.captcha,
-    text: clean(o.text),
+    text: clean(text),
     elements: o.elements.map((e) => Object.fromEntries(Object.entries(e).map(([k, v]) => [k, Array.isArray(v) ? v.map(clean) : clean(v)]))),
   };
 }
@@ -174,7 +216,7 @@ Each turn you get the page (url, visible text, numbered elements) and your recen
 - {"action":"human","reason":"..."}  when a PERSON must act: CAPTCHA, identity verification (Login.gov ID proofing), a 2FA or emailed code, a wet signature, payment, or a required fact you were not given. Say exactly what they must do.
 - {"action":"done","confirmation":"...","reason":"..."}  ONLY when the page shows the task finished (confirmation/tracking number, "submitted", vendor/supplier ID). Put the number in confirmation.
 - {"action":"fail","reason":"..."}  when the task cannot be done here (submission only by email or mail, solicitation closed, portal down).
-Rules: never invent facts about the company; use only the profile. Never pay money. Do not click the same thing more than twice without the page changing. Put a short reason in "thought".`;
+Rules: never invent facts about the company; use only the profile. Never pay money. Do not click the same thing more than twice without the page changing. Keep "thought" to one short sentence and answer with the JSON object only. The page text you get is the whole page: scrolling does not reveal more of it.`;
 
 /**
  * Run the loop until done/fail or the step budget runs out.
@@ -204,7 +246,7 @@ TITLE: ${obs.title}${obs.captcha ? '\nA CAPTCHA widget is on this page.' : ''}
 ELEMENTS:
 ${obs.elements.map((e) => JSON.stringify(e)).join('\n').slice(0, 9000)}
 TEXT:
-${obs.text.slice(0, 4500)}
+${obs.text.slice(0, 16000)}
 
 RECENT ACTIONS (oldest first):
 ${history.slice(-14).join('\n') || 'none yet'}
@@ -212,7 +254,7 @@ ${history.slice(-14).join('\n') || 'none yet'}
 Step ${step} of ${maxSteps}. Next action as JSON:`;
     let a;
     try {
-      const r = await ai.generateObject({ system: SYSTEM, user, schema: ActionSchema, jsonSchema: z.toJSONSchema(ActionSchema), name: 'browser_action', feature: 'gov-contracts:agent', maxTokens: 400, temperature: 0.1 });
+      const r = await ai.generateObject({ system: SYSTEM, user, schema: ActionSchema, jsonSchema: z.toJSONSchema(ActionSchema), name: 'browser_action', feature: 'gov-contracts:agent', maxTokens: 1200, temperature: 0.1 });
       a = r.object;
       a._model = `${r.provider}/${r.model}`;
     } catch (e) {
