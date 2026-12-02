@@ -140,3 +140,29 @@ test('c0mpute browser: gateway hello, ok control, attach to a page tab', async (
   assert.equal(bridgeUrl('https://gateway.c0mpute.com'), 'wss://gateway.c0mpute.com/browse/v1/ws');
   page.close();
 });
+
+test('submission page streams state and steps live over SSE (operators only)', async () => {
+  process.env.OPERATOR_API_KEY = 'op-key';
+  const S = await import('../src/store.js');
+  const { app } = await import('../src/app.js');
+  S.upsertSolicitation({ source: 't', ext_id: 'sse', title: 'Live run', prefilter: 5 });
+  const b = S.createSubmission({ solicitation_id: 't:sse', authorized_by: 'sub-1' });
+  assert.equal((await app.request(`/submissions/${b.id}/events`)).status, 401);
+  const res = await app.request(`/submissions/${b.id}/events`, { headers: { authorization: 'Bearer op-key' } });
+  assert.match(res.headers.get('content-type'), /text\/event-stream/);
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  const until = async (rx) => { while (!rx.test(buf)) { const { value, done } = await reader.read(); if (done) break; buf += dec.decode(value); } return buf; };
+  await until(/event: state/);
+  S.logSubmission(b.id, { stage: 'browser', result: 'renting a c0mpute browser' });
+  await until(/event: step[\s\S]*renting a c0mpute browser/);
+  S.setSubmission(b.id, { status: 'submitted', confirmation: 'C-9' });
+  assert.match(await until(/"confirmation":"C-9"/), /"confirmation":"C-9"/);
+  await reader.cancel();
+  const page = await (await app.request(`/submissions/${b.id}`, { headers: { authorization: 'Bearer op-key' } })).text();
+  assert.ok(page.includes('new EventSource'));
+  assert.ok(!page.includes('location.reload'));
+  const state = await (await app.request(`/submissions/${b.id}/state`, { headers: { authorization: 'Bearer op-key' } })).json();
+  assert.equal(state.state.status, 'submitted');
+});

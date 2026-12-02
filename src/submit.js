@@ -13,7 +13,7 @@
 import { z } from 'zod';
 import { makeAi } from './ai.js';
 import { runAgent } from './agent.js';
-import { browserConfigured, connect, rentBrowser, stopBrowser } from './cbrowser.js';
+import { browserConfigured, connect, rentBrowser, screenshot, stopBrowser } from './cbrowser.js';
 import { PROFILE } from './fit.js';
 import { markdownToPdf } from './pdf.js';
 import { draftOne } from './pipeline.js';
@@ -203,8 +203,10 @@ export async function runSubmission(id, { ai = makeAi({ ...process.env, C0MPUTE_
   let proposal = latestProposal(sol.id);
   if (!proposal) {
     stage('drafting');
-    log('draft', 'no proposal yet: drafting');
-    await draftOne(sol, { ai: makeAi() });
+    log('draft', 'no proposal yet: drafting (c0mpute first, Claude fallback)');
+    const t = Date.now();
+    await draftOne(sol, { ai });
+    log('draft', `drafted in ${Math.round((Date.now() - t) / 1000)} s`);
     proposal = latestProposal(sol.id);
     if (!proposal) throw new Error('drafting produced no proposal');
   }
@@ -215,7 +217,8 @@ export async function runSubmission(id, { ai = makeAi({ ...process.env, C0MPUTE_
   let price = sub.price;
   if (!price) {
     stage('pricing');
-    price = await priceProposal(sol, proposal, { ai: makeAi() });
+    log('price', `pricing the bid at $${process.env.GOV_RATE_USD_HOUR || 150}/h (c0mpute first, Claude fallback)`);
+    price = await priceProposal(sol, proposal, { ai });
     setSubmission(id, { price });
   }
   log('price', `${money(price.total)} (${price.set_by})`);
@@ -225,6 +228,7 @@ export async function runSubmission(id, { ai = makeAi({ ...process.env, C0MPUTE_
   // The document carries the real contact block (minus tax and bank numbers); prompts get `profile`.
   const md = finalMarkdown(sol, proposal, price, Object.fromEntries(Object.entries(company).filter(([k]) => !['ein', 'tin', 'ssn', 'dob', 'bank_routing', 'bank_account', 'bank_name'].includes(k))));
   setSubmission(id, { final_markdown: md });
+  log('document', `final proposal ready (${md.length.toLocaleString('en-US')} characters, PDF attached)`);
   const slug = String(sol.number || sol.id).replace(/[^\w.-]+/g, '-').slice(0, 60);
   const files = {
     proposal_pdf: { name: `${(profile.legal_name || 'proposal').replace(/[^\w]+/g, '-')}-proposal-${slug}.pdf`, mime: 'application/pdf', base64: markdownToPdf(md, { title: `Proposal: ${sol.title}` }).toString('base64') },
@@ -234,14 +238,23 @@ export async function runSubmission(id, { ai = makeAi({ ...process.env, C0MPUTE_
 
   // 4. A c0mpute browser.
   stage('browser');
+  log('browser', 'renting a c0mpute browser (usually 20-60 s)');
   const rental = await rentBrowser({ minutes: Number(process.env.SUBMIT_BROWSER_MINUTES || 180) });
   setSubmission(id, { rental_id: rental.id, watch_url: rental.browser.view_link, takeover_url: rental.browser.link });
   log('browser', `c0mpute browser ${rental.id} running`);
   let page;
   try {
     page = await connect(rental);
+    // A screenshot after every step: the submission page shows the browser as the agent sees it.
+    let shooting = false;
+    const snap = () => {
+      if (shooting || !page?.alive) return;
+      shooting = true;
+      screenshot(page).then((b64) => setSubmission(id, { shot: b64 })).catch(() => {}).finally(() => { shooting = false; });
+    };
+    snap();
     const hooks = {
-      onStep: (s) => log(getSubmission(id).status, s.result, { action: s.action, i: s.i, url: s.url, thought: s.thought, model: s.model }),
+      onStep: (s) => { log(getSubmission(id).status, s.result, { action: s.action, i: s.i, url: s.url, thought: s.thought, model: s.model }); snap(); },
       onHuman: (reason, url) => waitForHuman(id, reason, url),
     };
 
@@ -270,10 +283,13 @@ export async function runSubmission(id, { ai = makeAi({ ...process.env, C0MPUTE_
     stage('submitting');
     const portal = vendorPortals(sol)[0];
     const docs = documentsFor(sol.id, { withText: false }).map((d) => d.url).filter(Boolean).slice(0, 5);
+    // A bid from an email digest has no link: start from a web search for the buyer's own bid page.
+    const startUrl = sol.url || portal?.url || `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`${sol.agency || ''} ${sol.title} ${sol.number || ''} RFP bid`.trim())}`;
+    if (!sol.url) log('submitting', `no official link for this bid: searching for ${sol.agency || 'the buyer'}'s bid page`);
     const r = await runAgent({
-      page, ai, startUrl: sol.url || portal?.url, profile, files,
+      page, ai, startUrl, profile, files,
       secrets: { ...companySecrets, ...portalSecrets(portal?.key || '*') },
-      goal: `Submit ${profile.legal_name}'s bid for "${sol.title}" (solicitation ${sol.number || 'n/a'}, ${sol.agency || 'the buyer'}, due ${sol.due_at || 'n/a'}). Follow the buyer's submission instructions on the solicitation page. If the buyer uses a portal (PlanetBids, OpenGov, Bonfire, BidNet, Periscope, the county/state portal), sign in or register there (username {{portal.username}}, password {{portal.password}}, new accounts {{portal.new_password}}) and submit electronically: upload proposal_pdf as the proposal/technical response, enter the total price ${price.total} (USD) wherever a bid amount is asked, acknowledge addenda, and accept the standard terms and certifications. Answer questionnaire items from the profile only. If submission is ONLY by email, mail or hand delivery, stop with fail and say how it must be sent and to whom. Documents: ${docs.join(' ') || 'none'}. Finish with done and the confirmation or tracking number.`,
+      goal: `Submit ${profile.legal_name}'s bid for "${sol.title}" (solicitation ${sol.number || 'n/a'}, ${sol.agency || 'the buyer'}, due ${sol.due_at || 'n/a'}). ${sol.url ? '' : 'You start on web search results: find the buyer\'s OFFICIAL page for this exact solicitation (the city/agency website or its bid portal such as PlanetBids, OpenGov, Bonfire, BidNet, DemandStar), never a third-party aggregator. '}Follow the buyer's submission instructions on the solicitation page. If the buyer uses a portal (PlanetBids, OpenGov, Bonfire, BidNet, Periscope, the county/state portal), sign in or register there (username {{portal.username}}, password {{portal.password}}, new accounts {{portal.new_password}}) and submit electronically: upload proposal_pdf as the proposal/technical response, enter the total price ${price.total} (USD) wherever a bid amount is asked, acknowledge addenda, and accept the standard terms and certifications. Answer questionnaire items from the profile only. If submission is ONLY by email, mail or hand delivery, stop with fail and say how it must be sent and to whom. Documents: ${docs.join(' ') || 'none'}. Finish with done and the confirmation or tracking number.`,
       hooks,
     });
     setSubmission(id, { shot: r.shot || null });
