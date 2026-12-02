@@ -27,7 +27,17 @@ cd "$(dirname "$0")/.."
 
 VIENNA2=12D3KooWS4GCJ6c46n3yN6vKTAmQ2Faqx1Yufvkhob6bJxgFtvuX
 
-exec c0mpute apps deploy . \
+# Preferred: the image CI pushed to GHCR (.github/workflows/image.yml), pinned by
+# digest. Holders pull it from the registry, so dev2 never builds or serves
+# chunks (with dev2 under its disk floor, vienna2 logged "could not fetch
+# chunk: no holders" and kept the old version).
+#   PULL=ghcr.io/profullstack/gov-contracts@sha256:<digest> sh deploy/deploy.sh
+# Without PULL it builds here and publishes the image as a site (old path).
+SRC="."
+if [ -n "${PULL:-}" ]; then SRC="--pull $PULL"; fi
+
+# shellcheck disable=SC2086
+exec c0mpute apps deploy $SRC \
   --name gov-contracts \
   --port 8080 \
   --health /health \
