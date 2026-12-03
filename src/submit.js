@@ -15,6 +15,7 @@ import { makeAi } from './ai.js';
 import { runAgent } from './agent.js';
 import { browserConfigured, connect, rentBrowser, screenshot, stopBrowser } from './cbrowser.js';
 import { PROFILE } from './fit.js';
+import { currentOrg, withOrg } from './niche.js';
 import { markdownToPdf } from './pdf.js';
 import { brand } from './brand.js';
 import { templateCoverLetter, templateSummary } from './propose.js';
@@ -41,9 +42,15 @@ export const SENSITIVE = ['ein', 'tin', 'ssn', 'dob', 'bank_routing', 'bank_acco
  * the submitted document (never a prompt).
  */
 export function companyProfile(env = process.env) {
+  // The org whose bid is running (orgs.js): its saved details, over GOV_COMPANY for the default org.
+  const org = currentOrg();
   let c = {};
-  try { c = JSON.parse(env.GOV_COMPANY || '{}'); } catch { /* bad JSON: defaults */ }
-  const base = { legal_name: PROFILE.company, naics: PROFILE.naics, capabilities: PROFILE.summary, small_business: true, ...c };
+  if (org.isDefault) {
+    try { c = JSON.parse(env.GOV_COMPANY || '{}'); if (typeof c === 'string') c = JSON.parse(c); } catch { c = {}; }
+  }
+  const base = { legal_name: org.isDefault ? PROFILE.company : org.name, naics: PROFILE.naics.filter((x) => x !== '000000'), capabilities: PROFILE.summary, small_business: true, ...c, ...(org.company || {}) };
+  delete base.boilerplate;
+  delete base.tagline;
   const profile = {};
   const secrets = {};
   for (const [k, v] of Object.entries(base)) {
@@ -220,7 +227,14 @@ async function waitForHuman(id, reason, url, { maxMs } = {}) {
   throw new Error(`nobody finished "${reason}" in time; click Submit again when ready`);
 }
 
-export async function runSubmission(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEOUT_MS: process.env.AGENT_C0MPUTE_TIMEOUT_MS || '20000' }) } = {}) {
+/** Run a submission as the organization its bid belongs to. */
+export function runSubmission(id, opts) {
+  const sub = getSubmission(id);
+  const sol = sub ? getSolicitation(sub.solicitation_id) : null;
+  return withOrg(sol?.org_id, () => runSubmissionAs(id, opts));
+}
+
+async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEOUT_MS: process.env.AGENT_C0MPUTE_TIMEOUT_MS || '20000' }) } = {}) {
   const log = (stage, result, extra = {}) => logSubmission(id, { stage, result, ...extra });
   const stage = (status) => setSubmission(id, { status });
   const cancelled = () => getSubmission(id)?.status === 'cancelled';

@@ -11,7 +11,8 @@
  */
 import { z } from 'zod';
 import { makeAi } from './ai.js';
-import { DEFAULT_PROFILE, NICHE_LIBRARY, BASE_NEGATIVE, activeProfile, compile, keywordFragment, nicheMatch, normalizeProfile, setActiveProfile } from './niche.js';
+import { DEFAULT_PROFILE, NICHE_LIBRARY, BASE_NEGATIVE, activeProfile, keywordFragment, matchBest, normalizeProfile } from './niche.js';
+import { defaultOrg, getOrg, loadOrgs, saveOrgProfile } from './orgs.js';
 import { crawlSite } from './spider.js';
 import { logRun, now, openDb } from './store.js';
 
@@ -48,23 +49,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS profile_pages_fts USING fts5(url UNINDEXED, t
 const pj = (v, d) => { try { return JSON.parse(v); } catch { return d; } };
 const hostOf = (domain) => String(domain).replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/^www\./, '').toLowerCase();
 
-/** Load the saved profile into niche.js. Called at start. */
+/** Load every org's saved profile into niche.js. Called at start. Returns the default org's. */
 export function loadProfile() {
-  const r = db().prepare("SELECT data FROM profile WHERE id = 'active'").get();
-  return setActiveProfile(r ? pj(r.data, null) : null);
+  db();
+  loadOrgs();
+  return activeProfile();
 }
 
-export function saveProfile(p) {
-  const n = normalizeProfile(p);
-  db().prepare("INSERT INTO profile (id, domain, data, updated_at) VALUES ('active', ?, ?, ?) ON CONFLICT (id) DO UPDATE SET domain = excluded.domain, data = excluded.data, updated_at = excluded.updated_at")
-    .run(n.domain ?? null, JSON.stringify(n), now());
-  return setActiveProfile(n);
+/** Save an org's niche profile (the default org without an id). Returns it. */
+export function saveProfile(p, orgId) {
+  return saveOrgProfile(normalizeProfile(p), orgId).profile;
 }
 
-export function getProfile() {
-  const p = activeProfile();
-  const pages = db().prepare('SELECT COUNT(*) AS n FROM profile_pages WHERE domain = ?').get(hostOf(p.domain || '')).n;
-  return { ...p, indexed_pages: pages };
+/** An org's niche profile (the default org without an id), with its org and page count. */
+export function getProfile(orgId) {
+  const o = getOrg(orgId) || defaultOrg();
+  const p = o.profile;
+  const pages = db().prepare('SELECT COUNT(*) AS n FROM profile_pages WHERE domain = ?').get(hostOf(o.domain || p.domain || '')).n;
+  return { ...p, domain: o.domain || p.domain, org_id: o.id, org_name: o.name, indexed_pages: pages };
 }
 
 /** Replace a domain's indexed pages. */
@@ -243,21 +245,20 @@ export async function deriveProfile(domain, pages, { ai = makeAi() } = {}) {
  * card is hidden by the niche filter; bids that entered it go back to 'new'
  * so they are read and scored. Scored, drafted and resolved work is kept.
  */
-export function rescreen(profile = activeProfile()) {
-  compile(profile);
+export function rescreen() {
   const d = openDb();
   const rows = d.prepare("SELECT id, title, description, naics, status FROM solicitations WHERE due_at IS NULL OR due_at >= ?").all(now().slice(0, 10));
-  const upd = d.prepare('UPDATE solicitations SET prefilter = ?, niche_score = ?, niches = ?, status = ? WHERE id = ?');
+  const upd = d.prepare('UPDATE solicitations SET prefilter = ?, niche_score = ?, niches = ?, org_id = ?, status = ? WHERE id = ?');
   const counts = { checked: rows.length, in_niche: 0, entered: 0, left: 0 };
   d.exec('BEGIN');
   try {
     for (const r of rows) {
-      const m = nicheMatch(r, profile);
+      const m = matchBest(r);
       let status = r.status;
       if (m.score > 0 && r.status === 'skipped') { status = 'new'; counts.entered++; }
       else if (m.score === 0 && (r.status === 'new' || r.status === 'read')) { status = 'skipped'; counts.left++; }
       if (m.score > 0) counts.in_niche++;
-      upd.run(m.score, m.score, JSON.stringify(m.niches), status, r.id);
+      upd.run(m.score, m.score, JSON.stringify(m.niches), m.org_id, status, r.id);
     }
     d.exec('COMMIT');
   } catch (e) {
@@ -274,14 +275,15 @@ let running = null;
 export const crawlRunning = () => running;
 
 /** Crawl a domain, index it, derive the profile, make it active, re-screen. One at a time. */
-export async function buildProfile(domain, { maxPages, fetchPage, fetchSitemap, ai } = {}) {
+export async function buildProfile(domain, { maxPages, fetchPage, fetchSitemap, ai, orgId } = {}) {
   if (running) return { status: 'already running', domain: running };
-  const host = hostOf(domain || activeProfile().domain || DEFAULT_PROFILE.domain);
+  const org = getOrg(orgId) || defaultOrg();
+  const host = hostOf(domain || org.domain || org.profile.domain || DEFAULT_PROFILE.domain);
   running = host;
   try {
     const crawl = await crawlSite(host, { maxPages, ...(fetchPage ? { fetchPage } : {}), ...(fetchSitemap ? { fetchSitemap } : {}) });
     if (!crawl.pages.length) throw new Error(`no readable pages on ${host}: ${crawl.errors.map((e) => e.error).slice(0, 3).join('; ') || 'nothing fetched'}`);
-    return await applyPages(host, crawl.pages, { ai, crawl });
+    return await applyPages(host, crawl.pages, { ai, crawl, orgId: org.id });
   } catch (e) {
     logRun('profile', false, String(e?.message || e).slice(0, 300));
     throw e;
@@ -291,18 +293,21 @@ export async function buildProfile(domain, { maxPages, fetchPage, fetchSitemap, 
 }
 
 /** Pages read elsewhere (the CLI's local c0mpute spider) -> index, derive, activate, re-screen. */
-export async function applyPages(domain, pages, { ai = makeAi(), crawl = null } = {}) {
+export async function applyPages(domain, pages, { ai = makeAi(), crawl = null, orgId } = {}) {
   const host = hostOf(domain);
   indexPages(host, pages);
-  const prev = activeProfile();
+  const org = getOrg(orgId) || defaultOrg();
+  const prev = org.profile;
   const derived = await deriveProfile(host, pages, { ai });
+  // A second org keeps the name it was given; only the niches come from the site.
+  if (!org.isDefault || org.saved_company?.legal_name) derived.company = org.saved_company?.legal_name || org.name;
   // Operator edits survive a re-crawl: niches they switched off stay off.
   const off = new Set(prev.niches.filter((n) => n.enabled === false).map((n) => n.name.toLowerCase()));
   derived.niches = derived.niches.map((n) => (off.has(n.name.toLowerCase()) ? { ...n, enabled: false } : n));
-  const profile = saveProfile(derived);
-  const screened = rescreen(profile);
+  const profile = saveProfile(derived, org.id);
+  const screened = rescreen();
   const via = crawl?.via || pages.reduce((a, p) => ({ ...a, [p.via || 'pushed']: (a[p.via || 'pushed'] || 0) + 1 }), {});
-  const result = { domain: host, pages: pages.length, via, method: profile.method, niches: profile.niches.map((n) => n.name), screened, notes: crawl?.notes || [] };
+  const result = { org: org.id, domain: host, pages: pages.length, via, method: profile.method, niches: profile.niches.map((n) => n.name), screened, notes: crawl?.notes || [] };
   logRun('profile', true, result);
   return result;
 }

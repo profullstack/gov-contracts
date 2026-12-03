@@ -45,7 +45,8 @@ const stdin = async () => {
 const HELP = `gov-contracts: government contract opportunities, read and drafted. Submitting stays human.
 
   gov-contracts search [words] [--niche in|out|all|<name>] [--level federal|state|county|city] [--source sam|lacounty|digest] [--order fit|due|new|niche] [--limit N]
-  gov-contracts niches                 our niche profile (read from our website) and bids per niche
+  gov-contracts orgs                   organizations that bid here (one instance can bid as several)
+  gov-contracts niches [--org <id>]    an organization's niche profile (read from its website) and bids per niche
   gov-contracts site <words>           search our indexed website pages
   gov-contracts show <id>              one solicitation (e.g. sam:<notice id>, lacounty:50629)
   gov-contracts sources                where opportunities come from
@@ -56,6 +57,10 @@ operator (GOV_CONTRACTS_KEY):
                                        (c0mpute crawl.fetch via C0MPUTE_JOBS_URL or the c0mpute CLI, direct fallback)
   gov-contracts profile set --niches '[{"name":"...","keywords":["..."]}]' | --naics 541511,541512 | --off "Niche name"
   gov-contracts profile rescreen
+  gov-contracts org add "<name>" [domain] [--niches "Sales and lead generation"]
+  gov-contracts org set <id> --ein 12-3456789 --uei <12> --cage <5> --street .. --city .. --state .. --zip ..
+                                       --contact_name .. --contact_email .. --phone .. --certifications "SB, WOSB" [--default]
+  gov-contracts org show <id> | org rm <id>
   gov-contracts card <id>              one card, with the text to copy
   gov-contracts done <id> [note]       record that YOU did it (confirmation number, UEI...)
   gov-contracts dismiss <id> [note]
@@ -129,7 +134,7 @@ const commands = {
   async search() {
     const p = new URLSearchParams();
     if (pos.length) p.set('q', pos.join(' '));
-    for (const k of ['level', 'source', 'order', 'limit', 'niche']) if (flags[k]) p.set(k, flags[k]);
+    for (const k of ['level', 'source', 'order', 'limit', 'niche', 'org']) if (flags[k]) p.set(k, flags[k]);
     const rows = await call(`/api/v1/solicitations?${p}`);
     if (flags.json) return out(rows);
     rows.forEach((s) => console.log(line(s)));
@@ -146,8 +151,32 @@ const commands = {
     if (flags.json) return out(rows);
     rows.forEach((r) => console.log(`${r.gov_contracts ? '●' : '○'} ${r.name}  [${r.level || ''}]  ${r.gov_contracts ? r.gov_contracts.ingest : 'link only'}\n  ${r.official_url || ''}`));
   },
+  async orgs() {
+    const rows = await call('/api/v1/orgs');
+    if (flags.json) return out(rows);
+    for (const o of rows) {
+      console.log(`${o.default ? '●' : '○'} ${o.name}  [${o.id}]  ${o.domain || 'no website'}  ${o.open_bids} open bids\n    ${o.niches.join(', ') || 'no niches yet'}`);
+      if (o.missing?.length) console.log(`    missing for most bids: ${o.missing.join(', ')}`);
+    }
+  },
+  async org() {
+    const sub = pos[0];
+    const FIELDS = ['legal_name', 'dba', 'entity_type', 'state_of_incorporation', 'year_founded', 'employees', 'ein', 'uei', 'cage', 'duns', 'state_entity_number', 'state_vendor_ids', 'certifications', 'small_business', 'street', 'city', 'state', 'zip', 'country', 'contact_name', 'contact_title', 'contact_email', 'phone', 'website', 'tagline', 'boilerplate'];
+    const company = Object.fromEntries(FIELDS.filter((k) => flags[k] !== undefined).map((k) => [k, flags[k] === true ? 'true' : String(flags[k])]));
+    if (sub === 'add') {
+      if (!pos[1]) throw new Error('org add "<name>" [domain] [--niches "A,B"] [--ein ...]');
+      return console.log(JSON.stringify(await call('/api/v1/orgs', { method: 'POST', body: { name: pos[1], domain: pos[2], niches: flags.niches ? String(flags.niches).split(',').map((x) => x.trim()) : [], company } }), null, 2));
+    }
+    if (sub === 'set') {
+      if (!pos[1]) throw new Error('org set <id> --ein 12-3456789 --uei ... --street ... (see `gov-contracts help`)');
+      return console.log(JSON.stringify(await call(`/api/v1/orgs/${encodeURIComponent(pos[1])}`, { method: 'PUT', body: { company, ...(flags.name ? { name: flags.name } : {}), ...(flags.domain ? { domain: flags.domain } : {}), ...(flags.default ? { default: true } : {}) } }), null, 2));
+    }
+    if (sub === 'rm') return console.log(JSON.stringify(await call(`/api/v1/orgs/${encodeURIComponent(pos[1] || '')}`, { method: 'DELETE' }), null, 2));
+    if (sub === 'show') return console.log(JSON.stringify(await call(`/api/v1/orgs/${encodeURIComponent(pos[1] || '')}`), null, 2));
+    throw new Error('org add | set | show | rm');
+  },
   async niches() {
-    const p = await call('/api/v1/profile');
+    const p = await call(`/api/v1/profile${flags.org ? `?org=${encodeURIComponent(flags.org)}` : ''}`);
     if (flags.json) return out(p);
     console.log(`${p.company} (${p.domain || 'no site'})  source: ${p.source}${p.method ? ` · ${p.method}` : ''}${p.crawled_at ? ` · read ${p.crawled_at.slice(0, 16)}` : ''} · ${p.indexed_pages} pages${p.crawling ? ` · reading ${p.crawling} now` : ''}\n${p.summary}\n`);
     const counts = Object.fromEntries((p.niche_counts || []).map((r) => [r.niche, r.n]));
@@ -167,7 +196,7 @@ const commands = {
     if (sub === 'crawl') {
       const domain = pos[1] || (await call('/api/v1/profile')).domain;
       const maxPages = Number(flags.pages || 40);
-      if (!flags.local) return console.log(JSON.stringify(await call('/api/v1/profile/crawl', { method: 'POST', body: { domain, max_pages: maxPages } }), null, 2));
+      if (!flags.local) return console.log(JSON.stringify(await call('/api/v1/profile/crawl', { method: 'POST', body: { domain, max_pages: maxPages, org: flags.org } }), null, 2));
       if (!process.env.C0MPUTE_JOBS_URL && process.env.C0MPUTE_CRAWL_CLI === undefined) process.env.C0MPUTE_CRAWL_CLI = '1';
       process.env.GOV_CONTRACTS_LOCAL = '1';
       const { crawlSite, makePageFetcher } = await import('../src/spider.js');
@@ -177,7 +206,7 @@ const commands = {
       for (const n of crawl.notes) console.error(`  note: ${n}`);
       if (!crawl.pages.length) throw new Error(`no readable pages: ${crawl.errors.map((e) => e.error).slice(0, 3).join('; ')}`);
       console.error(`read ${crawl.pages.length} pages ${JSON.stringify(crawl.via)}; uploading`);
-      return console.log(JSON.stringify(await call('/api/v1/profile/pages', { method: 'POST', body: { domain, pages: crawl.pages } }), null, 2));
+      return console.log(JSON.stringify(await call('/api/v1/profile/pages', { method: 'POST', body: { domain, pages: crawl.pages, org: flags.org } }), null, 2));
     }
     if (sub === 'set') {
       const body = {};
@@ -197,7 +226,7 @@ const commands = {
   },
   async stats() { console.log(JSON.stringify(await call('/api/v1/stats'), null, 2)); },
   async queue() {
-    const rows = await call(`/api/v1/interventions?status=${flags.status || 'open'}&niche=${encodeURIComponent(flags.niche || 'in')}`);
+    const rows = await call(`/api/v1/interventions?status=${flags.status || 'open'}&niche=${encodeURIComponent(flags.niche || 'in')}${flags.org ? `&org=${encodeURIComponent(flags.org)}` : ''}`);
     if (flags.json) return out(rows);
     rows.forEach((iv) => console.log(`${iv.id}  [${iv.kind}] ${iv.title.slice(0, 90)}${iv.due_at ? `  due ${String(iv.due_at).slice(0, 10)}` : ''}`));
     if (!rows.length) console.log('Nothing waiting.');

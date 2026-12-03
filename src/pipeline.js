@@ -10,6 +10,8 @@ import { parseDigest } from './sources/digest.js';
 import { draftProposal, queueDecision } from './propose.js';
 import { scoreFit } from './fit.js';
 import { buildProfile, loadProfile, rescreen } from './profile.js';
+import { listOrgs } from './orgs.js';
+import { withOrg } from './niche.js';
 import { USER_AGENT } from './http.js';
 import {
   documentsFor, dueFor, findFeedTwin, getSolicitation, logRun, openDb, saveDocument, setSolicitation, upsertSolicitation,
@@ -66,7 +68,8 @@ export async function scoreOne(sol, { ai = makeAi() } = {}) {
     return null;
   }
   const docs = documentsFor(sol.id);
-  const fit = await scoreFit(sol, docs, { ai });
+  // Scored as the organization the bid belongs to.
+  const fit = await withOrg(sol.org_id, () => scoreFit(sol, docs, { ai }));
   setSolicitation(sol.id, { fit, fit_score: fit.score, status: 'scored' });
   const fresh = getSolicitation(sol.id);
   if (fit.method === 'ai' && fit.score >= DECIDE_MIN() && fit.score < DRAFT_MIN()) queueDecision(fresh);
@@ -75,7 +78,7 @@ export async function scoreOne(sol, { ai = makeAi() } = {}) {
 }
 
 export async function draftOne(sol, { ai = makeAi() } = {}) {
-  return draftProposal(sol, documentsFor(sol.id), { ai });
+  return withOrg(sol.org_id, () => draftProposal(sol, documentsFor(sol.id), { ai }));
 }
 
 /** Solicitations scored high enough by a model, not drafted yet. */
@@ -104,8 +107,8 @@ export async function workTick({ read = 3, score = 1, draft = 1 } = {}) {
 /** Load the saved niche profile; give solicitations saved before 0.2.0 their niche match. */
 export function bootProfile() {
   const p = loadProfile();
-  const missing = openDb().prepare('SELECT COUNT(*) AS n FROM solicitations WHERE niche_score IS NULL').get().n;
-  if (missing) rescreen(p);
+  const missing = openDb().prepare('SELECT COUNT(*) AS n FROM solicitations WHERE niche_score IS NULL OR (niche_score > 0 AND org_id IS NULL)').get().n;
+  if (missing) rescreen();
   return p;
 }
 
@@ -113,7 +116,15 @@ export function bootProfile() {
 export async function profileTick() {
   const domain = process.env.PROFILE_DOMAIN || 'profullstack.com';
   if (process.env.PROFILE_DISABLED === '1' || !domain) return { skipped: 'disabled' };
-  return buildProfile(domain, { maxPages: Number(process.env.PROFILE_MAX_PAGES || 40) });
+  const maxPages = Number(process.env.PROFILE_MAX_PAGES || 40);
+  // Every org with a website, the default org first (its domain falls back to PROFILE_DOMAIN).
+  const out = [];
+  for (const o of listOrgs()) {
+    const d = o.domain || (o.isDefault ? domain : null);
+    if (!d) continue;
+    try { out.push(await buildProfile(d, { maxPages, orgId: o.id })); } catch (e) { out.push({ org: o.id, error: String(e?.message || e).slice(0, 200) }); }
+  }
+  return out.length === 1 ? out[0] : out;
 }
 
 let daemon = null;

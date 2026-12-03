@@ -8,6 +8,7 @@
  * against it. The active profile is set by profile.js; until a site has been
  * read, DEFAULT_PROFILE (Profullstack's hand-written one) is used.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 /** Niches a website is checked against when no model answers. Each keyword is a regex fragment, matched as whole words. */
 export const NICHE_LIBRARY = [
@@ -23,6 +24,7 @@ export const NICHE_LIBRARY = [
   { name: 'Cloud, hosting and DevOps', naics: ['518210', '541513'], keywords: ['cloud', 'hosting', 'devops', 'kubernetes', 'aws', 'azure', 'google cloud', 'infrastructure as code', 'site reliability', 'managed services', 'it support', 'it modernization', 'cloud migration'] },
   { name: 'Data and analytics', naics: ['518210', '541512'], keywords: ['data analytics', 'data platform', 'data warehouse', 'business intelligence', 'dashboards?', 'data engineering', 'data science', 'reporting system'] },
   { name: 'GPU and compute rental', naics: ['518210', '532420'], keywords: ['gpu', 'high performance computing', 'hpc', 'compute (capacity|rental|resources)', 'bare metal', 'server rental', 'ai inference'] },
+  { name: 'Sales and lead generation', naics: ['541613', '561422', '541810'], keywords: ['lead generation', 'sales leads?', 'lead (qualification|nurturing)', 'appointment setting', 'telemarketing', 'outbound (sales|calling|marketing)', 'call cent(er|re)', 'contact cent(er|re)', 'business development services', 'customer acquisition', 'marketing automation', 'email marketing', 'digital marketing', 'outreach (services|campaigns?)', 'sales (outsourcing|enablement|development)', 'crm'] },
   { name: 'Blockchain and payments', naics: ['541511'], keywords: ['blockchain', 'cryptocurrenc\\w*', 'payment (gateway|processing|platform)', 'digital wallets?', 'web3'] },
 ];
 
@@ -51,7 +53,7 @@ export const DEFAULT_PROFILE = {
     'Cloud and hosting operations, DevOps, software maintenance and support',
     'Hardware and compute rental: GPU and server capacity, on-demand',
   ],
-  niches: NICHE_LIBRARY.filter((n) => !/blockchain/i.test(n.name)).map((n) => ({ ...n, enabled: true })),
+  niches: NICHE_LIBRARY.filter((n) => !/blockchain|lead generation/i.test(n.name)).map((n) => ({ ...n, enabled: true })),
   negative_keywords: BASE_NEGATIVE,
   naics: ['541511', '541512', '541513', '541519', '518210', '541690', '541715', '532420'],
   not_a_fit: [
@@ -139,11 +141,57 @@ export function compile(profile) {
 /** Label for a solicitation that matches only on one of our NAICS codes. */
 export const NAICS_NICHE = 'Our NAICS codes';
 
+/* ------------------------------------------------------------------ orgs -- */
+
+/**
+ * More than one organization can bid from the same instance (a software firm
+ * and a sales lead generation firm, say). Each has its own niche profile and
+ * company details (orgs.js stores them). Every solicitation is matched against
+ * all of them and belongs to the best match. Work on a solicitation runs
+ * inside that org's context (AsyncLocalStorage), so `activeProfile()`,
+ * `currentOrg()` and everything built on them (fit prompt, proposal, company
+ * block, letterhead) describe the right company even with other work in flight.
+ */
+export const DEFAULT_ORG_ID = 'profullstack';
+const ctx = new AsyncLocalStorage();
+
+const defaultOrgOf = (profile) => ({ id: DEFAULT_ORG_ID, name: profile.company, profile, company: {}, isDefault: true });
 let active = normalizeProfile({ ...DEFAULT_PROFILE, source: 'default' });
-export const activeProfile = () => active;
+let orgs = [defaultOrgOf(active)];
+
+/** All orgs, default first: [{ id, name, profile, company, isDefault }]. */
+export const orgProfiles = () => orgs;
+export function setOrgProfiles(list) {
+  const norm = (list || []).map((o) => ({ ...o, profile: normalizeProfile(o.profile), company: o.company || {}, isDefault: !!o.isDefault }));
+  if (!norm.length) norm.push(defaultOrgOf(normalizeProfile({ ...DEFAULT_PROFILE, source: 'default' })));
+  if (!norm.some((o) => o.isDefault)) norm[0].isDefault = true;
+  orgs = [...norm.filter((o) => o.isDefault), ...norm.filter((o) => !o.isDefault)];
+  active = orgs[0].profile;
+  return orgs;
+}
+export const orgById = (id) => orgs.find((o) => o.id === id) || null;
+/** The org whose work is running, else the default org. */
+export const currentOrg = () => ctx.getStore() || orgs[0];
+/** Run fn as an org (unknown or missing id = the default org). */
+export const withOrg = (id, fn) => ctx.run(orgById(id) || orgs[0], fn);
+
+export const activeProfile = () => ctx.getStore()?.profile || active;
+/** Replace the default org's profile (null = back to the hand-written default, one org). */
 export function setActiveProfile(p) {
-  active = p ? normalizeProfile(p) : normalizeProfile({ ...DEFAULT_PROFILE, source: 'default' });
+  if (!p) { setOrgProfiles([]); return active; }
+  const n = normalizeProfile(p);
+  setOrgProfiles(orgs.map((o) => (o.isDefault ? { ...o, profile: n } : o)));
   return active;
+}
+
+/** Best org for a solicitation: highest niche score, the default org on a tie. */
+export function matchBest(sol) {
+  let best = null;
+  for (const o of orgs) {
+    const m = nicheMatch(sol, o.profile);
+    if (!best || m.score > best.score) best = { ...m, org_id: o.id };
+  }
+  return best.score > 0 ? best : { ...best, org_id: null };
 }
 
 /**
@@ -152,12 +200,13 @@ export function setActiveProfile(p) {
  * title is about technology too, or the NAICS code is ours.
  * Returns { score 0-30, niches: [names], keywords: [hits], naics: bool, negative: [hits] }.
  */
-export function nicheMatch({ title = '', description = '', naics = '' } = {}, profile = active) {
+export function nicheMatch({ title = '', description = '', naics = '' } = {}, profile = activeProfile()) {
   const c = compile(profile);
   const head = String(title);
   const body = String(description).slice(0, 1500);
   const n = String(naics || '');
-  const naicsHit = c.naics.some((code) => n.includes(code)) ? 4 : /^54151|^5182/.test(n) ? 3 : 0;
+  // A near miss on the IT service codes counts only for an org that holds one of them.
+  const naicsHit = c.naics.some((code) => n.includes(code)) ? 4 : /^54151|^5182/.test(n) && c.naics.some((code) => /^54151|^5182/.test(code)) ? 3 : 0;
   const weakTitle = c.weak.filter((r) => r.test(head)).length;
   const hits = [];
   const titleNiches = new Set();
@@ -184,7 +233,7 @@ export function nicheMatch({ title = '', description = '', naics = '' } = {}, pr
 }
 
 /** The fit model's system prompt describes the bidder from the profile. */
-export function profileBrief(p = active) {
+export function profileBrief(p = activeProfile()) {
   const niches = p.niches.filter((n) => n.enabled !== false).map((n) => n.name);
   return `Company: ${p.company}${p.domain ? ` (${p.domain})` : ''}
 ${p.summary}

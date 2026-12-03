@@ -13,3 +13,5 @@ export { DEFAULT_PROFILE, NICHE_LIBRARY, nicheMatch, normalizeProfile, activePro
 export { crawlSite, makePageFetcher, extractLinks, parseSitemap, pageSummary } from './spider.js';
 export { buildProfile, applyPages, deriveProfile, getProfile, saveProfile, rescreen, searchPages } from './profile.js';
 export { VERSION } from './version.js';
+export { listOrgs, getOrg, createOrg, saveCompany, deleteOrg, setDefaultOrg, normalizeCompany, orgToOpenProfile, companyFromOpenProfile, COMPANY_FIELDS } from './orgs.js';
+export { withOrg, currentOrg, matchBest } from './niche.js';
