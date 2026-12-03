@@ -10,6 +10,7 @@
  */
 import { z } from 'zod';
 import { DRAFT_BANNER } from './safety.js';
+import { brand } from './brand.js';
 import { PROFILE, fitPrompt } from './fit.js';
 import { latestProposal, queueIntervention, saveProposal, setSolicitation } from './store.js';
 
@@ -93,11 +94,36 @@ export function toMarkdown(sol, p, { method } = {}) {
   return lines.join('\n') + '\n';
 }
 
+/** A real cover letter from the brand's boilerplate (media kit), for when no model wrote one. */
+export function templateCoverLetter(sol, b = brand()) {
+  const ref = [sol.number, sol.title].filter(Boolean).join(', ');
+  return [
+    `To the ${sol.agency || 'procurement'} evaluation committee:`,
+    '',
+    `${b.name} is pleased to submit this proposal in response to ${ref || 'your solicitation'}.`,
+    '',
+    b.boilerplate,
+    '',
+    'The technical approach below answers each requirement of the solicitation in its own order, and the compliance matrix shows where. Pricing is firm-fixed as shown in the Price section.',
+    '',
+    `Point of contact: ${[b.contact_name, b.contact_title].filter(Boolean).join(', ')}, ${[b.email, b.phone].filter(Boolean).join(', ')}.`,
+    '',
+    'Sincerely,',
+    '',
+    b.contact_name,
+    `${b.contact_title ? `${b.contact_title}, ` : ''}${b.name}`,
+  ].join('\n');
+}
+
+export function templateSummary(sol, b = brand()) {
+  return `${sol.agency || 'The buyer'} is seeking ${sol.title}. ${b.name} will deliver it with senior engineers directing AI coding agents, with every change shipped through review, tests and CI. The sections below follow the solicitation's requirements in order.`;
+}
+
 /** A skeleton when no model answered, so the card still exists and a person can write it. */
 export function templateProposal(sol, fit) {
   return {
-    cover_letter: `[TO WRITE] Letter to ${sol.agency || 'the buyer'} for ${sol.number || sol.title}: who we are, why we fit, point of contact.`,
-    executive_summary: '[TO WRITE] Two or three sentences: the buyer\'s problem, our approach, why us.',
+    cover_letter: templateCoverLetter(sol),
+    executive_summary: templateSummary(sol),
     technical_approach: '[TO WRITE] Respond to each requirement in the solicitation, in its own order and wording.',
     management_and_staffing: '',
     schedule: '',

@@ -1,7 +1,8 @@
 /** @profullstack/gov-contracts: library entry. The hosted app is ./server (src/app.js). */
 export { HUMAN_ONLY, NEEDS_AUTHORIZATION, READ_ONLY_HOSTS, DRAFT_BANNER, assertAuthorized } from './safety.js';
 export { startSubmission, resumeSubmission, cancelSubmission, companyProfile, priceProposal, finalMarkdown } from './submit.js';
-export { markdownToPdf } from './pdf.js';
+export { markdownToPdf, decodePng, textWidth } from './pdf.js';
+export { brand, MEDIA_KIT } from './brand.js';
 export { PROFILE, prefilter, scoreFit, keywordFit, FitSchema } from './fit.js';
 export { ADAPTERS, listSources, registry, sam, lacounty, digest } from './sources/index.js';
 export { parseDigest, parseMyGovWatch } from './sources/digest.js';

@@ -16,6 +16,8 @@ import { runAgent } from './agent.js';
 import { browserConfigured, connect, rentBrowser, screenshot, stopBrowser } from './cbrowser.js';
 import { PROFILE } from './fit.js';
 import { markdownToPdf } from './pdf.js';
+import { brand } from './brand.js';
+import { templateCoverLetter, templateSummary } from './propose.js';
 import { draftOne } from './pipeline.js';
 import { vendorPortals } from './propose.js';
 import { DRAFT_BANNER, assertAuthorized } from './safety.js';
@@ -101,9 +103,37 @@ export async function priceProposal(sol, proposal, { ai, env = process.env } = {
 
 const money = (n) => `$${Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
 
+/**
+ * Text that must never reach a buyer: the 0.2.0 template's instructions,
+ * signature placeholders and the internal "Prepared by" line. Instructions
+ * become the brand's real cover letter and summary. Also run on submissions
+ * stored before this existed, when their PDF is rendered.
+ */
+export function cleanForBuyer(md, sol = {}, b = brand()) {
+  const sign = [b.contact_name, `${b.contact_title ? `${b.contact_title}, ` : ''}${b.name}`].filter(Boolean).join('\n');
+  return String(md || '')
+    .split('\n')
+    .filter((l) => !/^\s*[-*]\s*Prepared by:/i.test(l))
+    .join('\n')
+    .replace(/^[ \t]*(?:\[TO WRITE\]\s*)?Letter to .*: who we are, why we fit, point of contact\.[ \t]*$/m, templateCoverLetter(sol, b))
+    .replace(/^[ \t]*(?:\[TO WRITE\]\s*)?Two or three sentences: the buyer's problem, our approach, why us\.[ \t]*$/m, templateSummary(sol, b))
+    .replace(/^[ \t]*(?:\[TO WRITE\]\s*)?Respond to each requirement in the solicitation, in its own order and wording\.[ \t]*$/m, '')
+    .replace(/\[\s*NAME\s*,\s*TITLE\s*\]/gi, sign)
+    .replace(/\[\s*NAME\s*\]/gi, b.contact_name || '')
+    .replace(/\[\s*TITLE\s*\]/gi, b.contact_title || '')
+    // Internal notes that are for the operator, not the buyer.
+    .replace(/^##\s+Required forms checklist\s*\n+(?:[-*]\s*\[ \]\s*Open the solicitation documents[^\n]*\n?)+/m, '')
+    .replace(/^[-*]\s*\[ \]\s*Open the solicitation documents and list every required form[^\n]*\n?/gm, '')
+    .replace(/\s*\((?:default estimate; )?no model answer\)/gi, '')
+    .replace(/\s*\(default estimate\)/gi, '')
+    // Compliance rows whose response was a placeholder point at the approach.
+    .replace(/^(\|[^|\n]+\|)\s*\|([^|\n]*)\|\s*$/gm, (row, req, sec) => (/^\|\s*(Requirement|:?-+:?)\s*\|$/.test(req) ? row : `${req} See Technical approach |${sec}|`))
+    .replace(/\n{3,}/g, '\n\n');
+}
+
 /** The submitted text: no draft banner, placeholders resolved or removed, prices filled in. */
 export function finalMarkdown(sol, proposal, price, profile) {
-  let md = String(proposal.markdown || '')
+  let md = cleanForBuyer(proposal.markdown, sol)
     .split('\n').filter((l) => !l.includes(DRAFT_BANNER) && !/^>\s*DRAFT/.test(l)).join('\n')
     .replace(/^# Proposal draft: /m, '# Proposal: ')
     .replace(/\[TO (?:CONFIRM|WRITE)[^\]]*\]/g, '')
@@ -118,7 +148,7 @@ export function finalMarkdown(sol, proposal, price, profile) {
   const addr = profile.address || [profile.street, [profile.city, [profile.state, profile.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ')].filter((x) => x && !String(x).includes('{{')).join(', ');
   const who = [profile.legal_name, addr, profile.contact_name && `${profile.contact_name}${profile.contact_title ? `, ${profile.contact_title}` : ''}`, profile.contact_email, profile.phone, profile.uei && `UEI ${profile.uei}`]
     .filter((x) => x && !String(x).startsWith('{{')).join('\n');
-  return `${md.trim()}\n\n## Submitted by\n\n${who}\n\nSolicitation ${sol.number || sol.id}, ${sol.agency || ''}.\n`;
+  return cleanForBuyer(`${md.trim()}\n\n## Submitted by\n\n${who}\n\nSolicitation ${sol.number || sol.id}, ${sol.agency || ''}.\n`, sol);
 }
 
 /* --------------------------------------------------------------------- run -- */
