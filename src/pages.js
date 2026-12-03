@@ -85,6 +85,7 @@ pre{background:var(--card);border:1px solid var(--line);border-radius:10px;paddi
 .foot{max-width:1100px;margin:40px auto 0;padding:0 16px;color:var(--mute)}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}.chips a{text-decoration:none}.pill.niche{color:var(--acc2);border-color:var(--acc2)}
 .niche-row{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;align-items:start;border-top:1px solid var(--line);padding:10px 0}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px 14px;margin:8px 0}.fld{display:flex;flex-direction:column;gap:3px;font-size:14px}.fld span{color:var(--mute)}.fld em{font-style:normal;font-size:11px;border:1px solid var(--line);border-radius:999px;padding:0 6px;margin-left:4px}.fld input[type=text]{width:100%}.fld.wide{grid-column:1/-1}.fld input[type=checkbox]{align-self:flex-start;width:18px;height:18px}h3{margin:18px 0 6px;font-size:16px}
 textarea.kw{width:100%;min-height:60px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:8px}
 `;
 
@@ -108,7 +109,7 @@ async function layout({ title, description, path = '/', signedIn = null }, body)
 <script type="module" data-webmcp src="https://cdn.jsdelivr.net/npm/@profullstack/webmcp@0.2.1/src/embed.js" data-mcp="/mcp" data-pages='{"home":"/","solicitations":"/solicitations","docs":"/docs"}'></script>
 </head>
 <body>
-<header class="top"><a class="brand" href="/">gov<span>.procurement</span></a><nav><a href="/solicitations">Solicitations</a><a href="/profile">Niches</a><a href="/docs">Docs</a>${auth}</nav></header>
+<header class="top"><a class="brand" href="/">gov<span>.procurement</span></a><nav><a href="/solicitations">Solicitations</a><a href="/profile">Organizations</a><a href="/docs">Docs</a>${auth}</nav></header>
 <main>${body}</main>
 ${site}
 ${pit}
@@ -149,10 +150,10 @@ export function submitCell(s, sub) {
   return `<form method="post" action="/s/${encodeURIComponent(s.id)}/submit"><button class="primary" title="AI agents register on the portal if needed and submit this bid on a c0mpute browser">Submit</button></form>${sub ? `<a class="note" href="/submissions/${h(sub.id)}">last: ${h(sub.status)}</a>` : ''}`;
 }
 
-function solTable(rows, { showFit, subs = {} }) {
+function solTable(rows, { showFit, subs = {}, orgNames = null }) {
   if (!rows.length) return '<p class="note">Nothing here yet. The first ingest runs a minute after start; sources refresh every 6 hours.</p>';
   return `<div class="tw"><table><thead><tr>${showFit ? '<th>Fit</th>' : ''}<th>Solicitation</th><th>Buyer</th><th>Due</th><th>Source</th>${showFit ? '<th></th>' : ''}</tr></thead><tbody>${rows
-    .map((s) => `<tr>${showFit ? `<td>${fitPill(s) || `<span class="pill">${h(s.status)}</span>`}</td>` : ''}<td><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a>${s.number ? `<div class="note">${h(s.number)}</div>` : ''}${nichePills(s)}</td><td>${h(s.agency || '')}<div class="note">${h(s.level || '')}${s.region ? ' · ' + h(s.region) : ''}</div></td><td>${due(s.due_at)}</td><td>${h(s.source)}</td>${showFit ? `<td>${submitCell(s, subs[s.id])}</td>` : ''}</tr>`)
+    .map((s) => `<tr>${showFit ? `<td>${fitPill(s) || `<span class="pill">${h(s.status)}</span>`}</td>` : ''}<td><a href="/s/${encodeURIComponent(s.id)}">${h(s.title)}</a>${s.number ? `<div class="note">${h(s.number)}</div>` : ''}${nichePills(s)}${orgNames && s.org_id && orgNames[s.org_id] ? `<div class="note">for ${h(orgNames[s.org_id])}</div>` : ''}</td><td>${h(s.agency || '')}<div class="note">${h(s.level || '')}${s.region ? ' · ' + h(s.region) : ''}</div></td><td>${due(s.due_at)}</td><td>${h(s.source)}</td>${showFit ? `<td>${submitCell(s, subs[s.id])}</td>` : ''}</tr>`)
     .join('')}</tbody></table></div>`;
 }
 
@@ -178,17 +179,18 @@ ${solTable(top, { showFit: isOperator, subs })}
   return layout({ title: 'gov.procurement: government contract opportunities, read and drafted', description: 'Find federal, state and local government contract opportunities, read the RFP, score the fit and draft a proposal. One click submits it with AI agents.', signedIn }, body);
 }
 
-export async function solicitationsPage({ rows, q, level, source, niche = 'in', niches = [], profile, signedIn, isOperator, subs = {} }) {
+export async function solicitationsPage({ rows, q, level, source, niche = 'in', niches = [], org = '', orgs = [], profile, signedIn, isOperator, subs = {} }) {
   const opt = (v, cur, label) => `<option value="${h(v)}"${v === cur ? ' selected' : ''}>${h(label)}</option>`;
   const body = `<h1>Open solicitations</h1>
-<p class="note">${niche === 'all' ? 'Every open bid.' : niche === 'in' ? `Only bids in our niches, read from <a href="/profile">${h(profile?.domain || 'our site')}</a>.` : niche === 'out' ? 'Bids outside our niches.' : `Niche: ${h(niche)}.`}</p>
+<p class="note">${niche === 'all' ? 'Every open bid.' : niche === 'in' ? `Only bids in ${org ? `${h(orgs.find((x) => x.id === org)?.name || org)}'s` : 'our'} niches${profile?.domain ? `, read from <a href="/profile${org ? `?org=${encodeURIComponent(org)}` : ''}">${h(profile.domain)}</a>` : ` (<a href="/profile${org ? `?org=${encodeURIComponent(org)}` : ''}">edit</a>)`}.` : niche === 'out' ? 'Bids outside our niches.' : `Niche: ${h(niche)}.`}</p>
 <form class="row" method="get" action="/solicitations">
+${orgs.length > 1 ? `<select name="org" aria-label="Organization">${opt('', org, 'Every organization')}${orgs.map((x) => opt(x.id, org, `${x.name} (${x.open_bids})`)).join('')}</select>` : ''}
 <select name="niche" aria-label="Niche">${opt('in', niche, 'Our niches')}${niches.map((n) => opt(n.niche, niche, `${n.niche} (${n.n})`)).join('')}${opt('out', niche, 'Outside our niches')}${opt('all', niche, 'Everything')}</select>
 <input type="search" name="q" value="${h(q || '')}" placeholder="software, permit, cybersecurity..." aria-label="Search">
 <select name="level" aria-label="Level">${opt('', level || '', 'Any level')}${['federal', 'state', 'county', 'city'].map((l) => opt(l, level, l)).join('')}</select>
 <select name="source" aria-label="Source">${opt('', source || '', 'Any source')}${['sam', 'lacounty', 'digest'].map((l) => opt(l, source, l)).join('')}</select>
 <button class="primary">Search</button></form>
-${solTable(rows, { showFit: isOperator, subs })}`;
+${solTable(rows, { showFit: isOperator, subs, orgNames: orgs.length > 1 ? Object.fromEntries(orgs.map((x) => [x.id, x.name])) : null })}`;
   return layout({ title: 'Open solicitations · gov.procurement', description: 'Open government contract opportunities.', path: '/solicitations', signedIn }, body);
 }
 
@@ -251,6 +253,7 @@ export function cardHtml(iv, sub = null) {
 <div class="eyebrow">${h(KIND_LABEL[iv.kind] || iv.kind)}${iv.due_at ? ` · due ${due(iv.due_at)}` : ''}${iv.fit_score != null ? ` · fit ${h(iv.fit_score)}` : ''}${resolved ? ` · ${h(iv.status)}` : ''}</div>
 <h3>${h(iv.title)}</h3>
 ${Array.isArray(iv.niches) && iv.niches.length ? `<div>${iv.niches.slice(0, 3).map((n) => `<span class="pill niche">${h(n)}</span>`).join('')}</div>` : ''}
+${iv.org_name ? `<div class="note">Bidding as ${h(iv.org_name)}</div>` : ''}
 ${iv.agency ? `<div class="meta">${h(iv.agency)}${iv.number ? ` · ${h(iv.number)}` : ''}${iv.solicitation_id ? ` · <a href="/s/${encodeURIComponent(iv.solicitation_id)}">solicitation</a>` : ''}${iv.proposal_id ? ` · <a href="/p/${h(iv.proposal_id)}">proposal</a>` : ''}</div>` : ''}
 ${mdLite(iv.body)}
 ${iv.copy_text ? `<textarea readonly id="copy-${h(iv.id)}" aria-label="Text to copy">${h(iv.copy_text)}</textarea><div class="note">${h(iv.copy_text.length)} characters</div>` : ''}
@@ -269,16 +272,19 @@ ${resolved ? `<p class="note">${h(iv.status)} ${iv.resolved_at ? h(iv.resolved_a
 
 const COPY_JS = `<script>document.addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(!b)return;const t=document.getElementById(b.dataset.copy);navigator.clipboard.writeText(t.value).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1500)})});</script>`;
 
-export async function queuePage({ items, status, counts, niche = 'in', hidden = 0, niches = [], profile, account, subs = {} }) {
-  const qs = (o) => new URLSearchParams({ status, niche, ...o }).toString();
+export async function queuePage({ items, status, counts, niche = 'in', org = '', orgs = [], hidden = 0, niches = [], profile, account, subs = {} }) {
+  const qs = (o) => new URLSearchParams({ status, niche, ...(org ? { org } : {}), ...o }).toString();
+  const orgChip = (v, label) => `<a class="pill${org === v ? ' fit' : ''}" href="/queue?${new URLSearchParams({ status, niche: 'in', ...(v ? { org: v } : {}) })}">${h(label)}</a>`;
+  const orgName = Object.fromEntries(orgs.map((x) => [x.id, x.name]));
   const tab = (v, label) => `<a class="btn${status === v ? ' primary' : ''}" href="/queue?${qs({ status: v })}">${label}${counts[v] != null ? ` (${counts[v]})` : ''}</a>`;
   const chip = (v, label) => `<a class="pill${niche === v ? ' fit' : ''}" href="/queue?${qs({ niche: v })}">${h(label)}</a>`;
   const body = `<h1>Interventions</h1>
 <p class="lede">What is waiting on a decision. On any bid card, <b>Automate: submit with agents</b> hands the whole job to AI agents on a c0mpute browser: draft, price (or yours), vendor registration, certification, submission. Your click is the authorization; they hand you the live browser only for CAPTCHAs, ID checks and codes. Signed in as ${h(account?.name || 'operator')}. <a href="/submissions">Submissions</a></p>
+${orgs.length > 1 ? `<div class="chips">${orgChip('', 'Every organization')}${orgs.map((x) => orgChip(x.id, x.name)).join('')}</div>` : ''}
 <div class="chips">${chip('in', 'Our niches')}${niches.slice(0, 10).map((n) => chip(n.niche, n.niche)).join('')}${chip('all', 'Everything')}</div>
 ${hidden > 0 ? `<p class="note">${h(hidden)} card${hidden === 1 ? '' : 's'} outside ${niche === 'in' ? 'our niches' : h(niche)} hidden. <a href="/queue?${qs({ niche: 'all' })}">Show everything</a> or <a href="/profile">change the niches</a> (read from ${h(profile?.domain || 'our site')}).</p>` : ''}
 <div class="row">${tab('open', 'Open')}${tab('done', 'Done')}${tab('dismissed', 'Dismissed')}${tab('all', 'All')}</div>
-<div class="cards">${items.length ? items.map((iv) => cardHtml(iv, subs[iv.solicitation_id] || null)).join('') : '<p class="note">Nothing waiting on you.</p>'}</div>${COPY_JS}`;
+<div class="cards">${items.length ? items.map((iv) => cardHtml({ ...iv, org_name: orgs.length > 1 ? orgName[iv.org_id] : null }, subs[iv.solicitation_id] || null)).join('') : '<p class="note">Nothing waiting on you.</p>'}</div>${COPY_JS}`;
   return layout({ title: 'Queue · gov.procurement', description: 'Human intervention queue.', path: '/queue', signedIn: account }, body);
 }
 
@@ -291,36 +297,71 @@ export async function proposalPage({ p, s, account }) {
   return layout({ title: `Proposal: ${s.title}`, description: 'Proposal draft', path: `/p/${p.id}`, signedIn: account }, body);
 }
 
-export async function profilePage({ p, pages, running, library, isOperator, signedIn, notice }) {
+export async function profilePage({ p, org, orgs = [], fields = [], counts = [], pages, running, library, isOperator, signedIn, notice }) {
+  const o = encodeURIComponent(org.id);
   const vias = pages.reduce((a, x) => ({ ...a, [x.via]: (a[x.via] || 0) + 1 }), {});
-  const niches = p.niches.map((n, i) => (isOperator
-    ? `<div class="niche-row"><input type="checkbox" name="enabled" value="${i}" id="n${i}"${n.enabled !== false ? ' checked' : ''}><div><label for="n${i}"><b>${h(n.name)}</b></label>${n.evidence ? `<div class="note">${h(n.evidence)}</div>` : ''}<textarea class="kw" name="kw_${i}" aria-label="Keywords for ${h(n.name)}">${h(n.keywords.join(', '))}</textarea></div></div>`
-    : `<div class="niche-row"><span class="pill${n.enabled !== false ? ' fit' : ''}">${n.enabled !== false ? 'on' : 'off'}</span><div><b>${h(n.name)}</b>${n.evidence ? `<div class="note">${h(n.evidence)}</div>` : ''}<div class="note">${h(n.keywords.slice(0, 14).join(', '))}</div></div></div>`)).join('');
-  const missing = library.filter((l) => !p.niches.some((n) => n.name.toLowerCase() === l.name.toLowerCase()));
-  const source = p.source === 'default' ? 'hand-written default (site not read yet)' : p.source;
-  const body = `<h1>Our niches</h1>
+  const n = Object.fromEntries(counts.map((r) => [r.niche, r.n]));
+  const shown = p.niches.filter((x) => x.name !== 'Not set yet');
+  const niches = shown.length ? p.niches.map((x, i) => (x.name === 'Not set yet' ? '' : isOperator
+    ? `<div class="niche-row"><input type="checkbox" name="enabled" value="${i}" id="n${i}"${x.enabled !== false ? ' checked' : ''}><div><label for="n${i}"><b>${h(x.name)}</b></label>${n[x.name] ? ` <span class="pill">${h(n[x.name])} open bids</span>` : ''}${x.evidence ? `<div class="note">${h(x.evidence)}</div>` : ''}<textarea class="kw" name="kw_${i}" aria-label="Keywords for ${h(x.name)}">${h(x.keywords.join(', '))}</textarea></div></div>`
+    : `<div class="niche-row"><span class="pill${x.enabled !== false ? ' fit' : ''}">${x.enabled !== false ? 'on' : 'off'}</span><div><b>${h(x.name)}</b>${x.evidence ? `<div class="note">${h(x.evidence)}</div>` : ''}<div class="note">${h(x.keywords.slice(0, 14).join(', '))}</div></div></div>`)).join('')
+    : '<p class="note">No niches yet. Read the website below, or add a niche by name (start typing: the list suggests ours, such as "Sales and lead generation").</p>';
+  const missing = library.filter((l) => !p.niches.some((x) => x.name.toLowerCase() === l.name.toLowerCase()));
+  const source = p.source === 'default' ? 'hand-written default (site not read yet)' : p.source === 'new' ? 'new (site not read yet)' : p.source;
+  const naics = p.naics.filter((x) => x !== '000000');
+  const tabs = `<div class="chips">${orgs.map((x) => `<a class="pill${x.id === org.id ? ' fit' : ''}" href="/profile?org=${encodeURIComponent(x.id)}">${h(x.name)}${x.default ? ' (default)' : ''} · ${h(x.open_bids)}</a>`).join('')}${isOperator ? '<a class="pill" href="#add-org">+ Add organization</a>' : ''}</div>`;
+
+  const c = org.company || {};
+  const groups = [...new Set(fields.map((f) => f.group))];
+  const input = (f) => {
+    const v = c[f.key];
+    if (f.type === 'bool') return `<label class="fld"><span>${h(f.label)}</span><input type="checkbox" name="${f.key}" value="1"${v ? ' checked' : ''}></label>`;
+    if (f.type === 'text') return `<label class="fld wide"><span>${h(f.label)}</span><textarea class="kw" name="${f.key}">${h(v || '')}</textarea></label>`;
+    return `<label class="fld"><span>${h(f.label)}${f.sensitive ? ' <em title="Typed into forms by the agents; never shown to a model or the public">private</em>' : ''}</span><input type="text" name="${f.key}" value="${h(v ?? '')}" placeholder="${h(f.placeholder || '')}" autocomplete="off"></label>`;
+  };
+  const company = isOperator
+    ? `<h2 id="company">Company details</h2>
+${org.missing?.length ? `<p class="warn">Missing for most bids: ${h(org.missing.join(', '))}.</p>` : '<p class="note ok">Everything most bid forms ask for is filled in.</p>'}
+<p class="note">What portals and bid forms ask for. The agents type the fields marked private straight into the page; no model sees them and they are never public.${org.default ? ' Details kept in the vault (GOV_COMPANY) show here too; what you save here wins.' : ''} Public profile: <a href="/orgs/${o}/openprofile.md">OpenProfile.md</a>.</p>
+<form method="post" action="/profile"><input type="hidden" name="org" value="${h(org.id)}"><input type="hidden" name="action" value="company">
+<div class="grid2"><label class="fld"><span>Organization name (here)</span><input type="text" name="org_name" value="${h(org.name)}"></label><label class="fld"><span>Website the niches are read from</span><input type="text" name="org_domain" value="${h(org.domain || '')}" placeholder="example.com"></label></div>
+${groups.map((g) => `<h3>${h(g)}</h3><div class="grid2">${fields.filter((f) => f.group === g).map(input).join('')}</div>`).join('')}
+<p class="row"><button class="primary">Save company details</button></p></form>`
+    : `<h2>Company</h2><p>${h(c.legal_name || org.name)}${c.city && c.state ? `, ${h(c.city)}, ${h(c.state)}` : ''}${c.uei ? ` · UEI ${h(c.uei)}` : ''}${c.cage ? ` · CAGE ${h(c.cage)}` : ''}${c.certifications ? ` · ${h(c.certifications)}` : ''}. <a href="/orgs/${o}/openprofile.md">OpenProfile.md</a></p>`;
+
+  const body = `<h1>Organizations and niches</h1>
 ${notice ? `<p class="warn">${h(notice)}</p>` : ''}
 ${running ? `<p class="warn">Reading ${h(running)} now. Refresh in a minute.</p>` : ''}
+<p class="note">Each organization bids under its own name, details and niches. Every bid goes to the organization whose niches it matches best.</p>
+${tabs}
+<h2>${h(org.name)}</h2>
 <p class="lede">${h(p.summary)}</p>
-<p><span class="pill">${h(p.company)}</span>${p.domain ? `<span class="pill">${h(p.domain)}</span>` : ''}<span class="pill">${h(source)}</span>${p.method ? `<span class="pill">${h(p.method)}</span>` : ''}${p.crawled_at ? `<span class="pill">read ${h(String(p.crawled_at).slice(0, 16).replace('T', ' '))}</span>` : ''}<span class="pill">${h(p.indexed_pages ?? pages.length)} pages indexed</span>${Object.entries(vias).map(([k, v]) => `<span class="pill">${h(k)}: ${h(v)}</span>`).join('')}</p>
+<p>${p.domain ? `<span class="pill">${h(p.domain)}</span>` : ''}<span class="pill">${h(source)}</span>${p.method ? `<span class="pill">${h(p.method)}</span>` : ''}${p.crawled_at ? `<span class="pill">read ${h(String(p.crawled_at).slice(0, 16).replace('T', ' '))}</span>` : ''}<span class="pill">${h(p.indexed_pages ?? pages.length)} pages indexed</span>${Object.entries(vias).map(([k, v]) => `<span class="pill">${h(k)}: ${h(v)}</span>`).join('')}<a class="pill" href="/solicitations?org=${o}">${h(org.open_bids ?? orgs.find((x) => x.id === org.id)?.open_bids ?? 0)} open bids</a></p>
 ${p.ai_error ? `<p class="note err">The model did not answer (${h(p.ai_error)}); niches come from the site's own wording.</p>` : ''}
-<p class="note">Every bid is matched against these niches (title first; NAICS ${h(p.naics.join(', '))} counts too). Bids outside them are never read, scored or drafted, and their cards stay out of the queue's default view.</p>
-${isOperator ? `<form method="post" action="/profile" class="row"><input type="hidden" name="action" value="crawl"><input type="text" name="domain" value="${h(p.domain || '')}" aria-label="Domain" placeholder="profullstack.com"><input type="text" name="max_pages" value="40" aria-label="Pages" size="4"><button class="primary"${running ? ' disabled' : ''}>Read the site again</button></form>
+<p class="note">Bids are matched against these niches (title first${naics.length ? `; NAICS ${h(naics.join(', '))} counts too` : ''}). Bids outside every organization's niches are never read, scored or drafted.</p>
+${isOperator ? `<form method="post" action="/profile" class="row"><input type="hidden" name="org" value="${h(org.id)}"><input type="hidden" name="action" value="crawl"><input type="text" name="domain" value="${h(p.domain || '')}" aria-label="Domain" placeholder="example.com"><input type="text" name="max_pages" value="40" aria-label="Pages" size="4"><button class="primary"${running ? ' disabled' : ''}>Read the site${p.crawled_at ? ' again' : ''}</button></form>
 <p class="note">Pages are fetched through c0mpute (crawl.fetch) when a worker is free, otherwise directly (robots.txt honoured). A model (c0mpute first) names the niches; niches you switch off stay off after a re-read.</p>
-<form method="post" action="/profile">
+<form method="post" action="/profile"><input type="hidden" name="org" value="${h(org.id)}"><input type="hidden" name="action" value="niches">
 <h2>Niches</h2>${niches}
-<h2>Add a niche</h2>
-<div class="row"><input type="text" name="new_name" list="lib" placeholder="Agentic engineering" aria-label="Niche name" style="flex:1"><datalist id="lib">${missing.map((l) => `<option value="${h(l.name)}">`).join('')}</datalist></div>
+<h3>Add a niche</h3>
+<div class="row"><input type="text" name="new_name" list="lib" placeholder="Sales and lead generation" aria-label="Niche name" style="flex:1"><datalist id="lib">${missing.map((l) => `<option value="${h(l.name)}">`).join('')}</datalist></div>
 <textarea class="kw" name="new_keywords" placeholder="keywords a bid title would use, comma separated (blank = the library's list for that name)" aria-label="New niche keywords"></textarea>
-<h2>NAICS codes</h2><input type="text" name="naics" value="${h(p.naics.join(', '))}" style="width:100%" aria-label="NAICS codes">
-<h2>Never a fit</h2><textarea class="kw" name="negative" aria-label="Negative keywords">${h(p.negative_keywords.join(', '))}</textarea>
-<p class="row"><button class="primary">Save and re-screen open bids</button></p></form>`
+<h3>NAICS codes</h3><input type="text" name="naics" value="${h(naics.join(', '))}" style="width:100%" aria-label="NAICS codes">
+<h3>Never a fit</h3><textarea class="kw" name="negative" aria-label="Negative keywords">${h(p.negative_keywords.join(', '))}</textarea>
+<p class="row"><button class="primary">Save niches and re-screen open bids</button></p></form>`
     : `<h2>Niches</h2>${niches}<p class="note">Operators can edit these after signing in.</p>`}
+${company}
+${isOperator ? `${org.default ? '' : `<div class="row"><form method="post" action="/profile"><input type="hidden" name="org" value="${h(org.id)}"><input type="hidden" name="action" value="default_org"><button>Make ${h(org.name)} the default</button></form><form method="post" action="/profile" onsubmit="return confirm('Remove ${h(org.name).replace(/'/g, '')}? Its bids go back to the other organizations.')"><input type="hidden" name="org" value="${h(org.id)}"><input type="hidden" name="action" value="delete_org"><button>Remove this organization</button></form></div><p class="note">The default organization wins a tie and is used for bids added before organizations existed.</p>`}
+<h2 id="add-org">Add an organization</h2>
+<p class="note">Another company or line of business you bid as, for example sales lead generation. Give its website and the niches are read from it; or tick niches now and add the website later.</p>
+<form method="post" action="/profile"><input type="hidden" name="action" value="add_org">
+<div class="grid2"><label class="fld"><span>Name</span><input type="text" name="name" required placeholder="Acme Lead Generation LLC"></label><label class="fld"><span>Website (optional)</span><input type="text" name="domain" placeholder="acmeleads.com"></label></div>
+<div class="chips">${library.map((l) => `<label class="pill"><input type="checkbox" name="niches" value="${h(l.name)}"> ${h(l.name)}</label>`).join('')}</div>
+<p class="row"><button class="primary">Add organization</button></p></form>` : ''}
 ${pages.length ? `<h2>Pages read</h2><ul>${pages.slice(0, 60).map((x) => `<li><a href="${h(x.url)}" rel="noopener" target="_blank">${h(x.title || x.url)}</a> <span class="note">${h(x.via)} · ${h(x.text_chars || 0)} chars</span></li>`).join('')}</ul>` : ''}`;
-  return layout({ title: 'Our niches · gov.procurement', description: 'The niches bids are filtered by, read from our own website.', path: '/profile', signedIn }, body);
+  return layout({ title: `${org.name}: niches and company · gov.procurement`, description: 'The organizations that bid here, their niches and company details.', path: '/profile', signedIn }, body);
 }
 
-/** What the live submission page needs (no secrets; the take-over link is operator-only and this page is too). */
 export function submissionState(b) {
   return {
     id: b.id, status: b.status, label: SUB_LABEL[b.status] || b.status, confirmation: b.confirmation, error: b.error,
@@ -469,7 +510,10 @@ export const MCP_TOOLS_DOC = [
   ['resolve_intervention', 'Operator: mark a card done or dismissed (records what a PERSON did).'],
   ['draft_proposal', 'Operator: queue a (re)draft for a solicitation.'],
   ['ingest_digest', 'Operator: add the solicitations listed in a forwarded bid digest.'],
-  ['get_profile', 'Our niche profile (read from our website) and open bids per niche.'],
+  ['list_orgs', 'The organizations that bid here, their niches and (operators) company details.'],
+  ['save_org', 'Operator: add or edit an organization: name, website, niches, EIN, UEI, CAGE, address, contact.'],
+  ['delete_org', 'Operator: remove an organization (never the default).'],
+  ['get_profile', 'An organization\'s niche profile (read from its website) and open bids per niche.'],
   ['search_profile_pages', 'Full-text search over our indexed website pages.'],
   ['crawl_profile', 'Operator: re-read a website and re-derive the niches.'],
   ['update_profile', 'Operator: edit niches, NAICS and never-a-fit words; re-screens open bids.'],
@@ -489,7 +533,9 @@ export async function docsPage({ signedIn }) {
 <li><b>Submit</b> (one click): price, final text and PDF, vendor registration where needed, electronic submission, confirmation recorded. 40-59 asks a person "worth a bid?".</li></ol>
 <h2 id="api">HTTP API</h2>
 <pre>GET  /api/v1/solicitations?q=&level=&source=&niche=in|out|all|&lt;niche name&gt;&limit=&order=fit|due|new|niche
-GET  /api/v1/profile                 our niches, read from our website
+GET  /api/v1/orgs                    organizations that bid here (company details for operators)
+GET  /api/v1/orgs/:id                one organization; /orgs/:id/openprofile.md is its OpenProfile
+GET  /api/v1/profile?org=            an organization's niches, read from its website
 GET  /api/v1/profile/search?q=       full-text search over the indexed site
 GET  /api/v1/solicitations/:id
 GET  /api/v1/sources
@@ -506,14 +552,20 @@ POST /api/v1/ingest/digest            {"text":"...forwarded digest body..."}
 POST /api/v1/run/:job                 ingest-sam | ingest-lacounty | work | profile | rescreen
 POST /api/v1/profile/crawl           {"domain":"profullstack.com","max_pages":40}
 POST /api/v1/profile/pages           {"domain":"...","pages":[{"url","title","text","via"}]}  (pages you read yourself)
-PUT  /api/v1/profile                 {"niches":[{"name","keywords","enabled"}],"naics":[],"negative_keywords":[]}</pre>
+POST /api/v1/orgs                    {"name":"Acme Leads LLC","domain":"acmeleads.com","niches":["Sales and lead generation"],"company":{"ein":"12-3456789"}}
+PUT  /api/v1/orgs/:id                {"company":{"uei":"...","street":"..."},"name":"...","domain":"...","default":true}
+DELETE /api/v1/orgs/:id
+PUT  /api/v1/profile                 {"org":"<id>", "niches":[{"name","keywords","enabled"}],"naics":[],"negative_keywords":[]}</pre>
 <h2 id="mcp">MCP</h2>
 <p>Streamable HTTP at <code>${h(SITE)}mcp</code>. Operator tools need the Bearer key on the connection.</p>
 <table><tbody>${MCP_TOOLS_DOC.map(([n, d]) => `<tr><td><code>${n}</code></td><td>${h(d)}</td></tr>`).join('')}</tbody></table>
 <h2 id="cli">CLI and TUI</h2>
 <pre>npx @profullstack/gov-contracts search software --level county
 gov-contracts show sam:&lt;id&gt;
-gov-contracts niches                # our niche profile
+gov-contracts orgs                  # organizations that bid here
+gov-contracts org add "Acme Leads LLC" acmeleads.com --niches "Sales and lead generation"
+gov-contracts org set acme-leads-llc --ein 12-3456789 --uei ABCDEF123456 --street "1 Main St" --city Austin --state TX --zip 78701
+gov-contracts niches --org acme-leads-llc   # an organization's niche profile
 gov-contracts search software --niche "Agentic engineering"
 gov-contracts profile crawl profullstack.com --local   # read the site here with the c0mpute spider, then upload
 gov-contracts queue                 # needs GOV_CONTRACTS_KEY

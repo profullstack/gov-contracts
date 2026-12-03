@@ -52,6 +52,20 @@ Bids are filtered by what the bidder actually sells, read from its own site (`PR
 
 Operators edit it at `/profile` (switch niches off, change keywords, add a niche, NAICS, never-a-fit words); switched-off niches stay off after the weekly re-read. CLI: `gov-contracts niches`, `gov-contracts profile crawl profullstack.com --local` (crawl from your machine with the c0mpute spider, then upload), `gov-contracts profile set --off "Blockchain and payments"`.
 
+## Organizations
+
+One instance can bid as more than one organization: a software firm and a sales lead generation firm, or a client's company. Each organization (`src/orgs.js`) has its own:
+
+- **Niches**, read from its own website or picked from the library (which includes "Sales and lead generation"). Every bid is matched against all organizations and belongs to the best match (the default organization on a tie). `/solicitations?org=` and `/queue?org=` filter by organization.
+- **Company details**: legal name, DBA, entity type, EIN, SAM.gov UEI, CAGE, DUNS, state entity number, vendor IDs, certifications, address, contact, letterhead line and about paragraph. Identifiers are checked and formatted (an EIN is 9 digits, a UEI 12 characters, a CAGE code 5). The EIN, DUNS, street, ZIP and phone are private: agents type them into forms as placeholders, a model never sees them, and the public API and pages never return them.
+- **Letterhead**: proposals for another organization carry its name and details, not the Profullstack mark.
+
+Fit scoring, drafting, pricing, the PDF and the submission agents all run as the organization the bid belongs to. The default organization keeps reading `GOV_COMPANY` underneath what is saved, so details kept in the vault keep working.
+
+Manage them at `/profile` (operators), `gov-contracts orgs` / `org add|set|show|rm`, the API (`/api/v1/orgs`) or MCP (`list_orgs`, `save_org`, `delete_org`).
+
+There is no OpenOrg spec: the house convention for a business is an [OpenProfile.md](https://logicsrc.com/openprofile) with `Kind: organization`. Each organization is published at `/orgs/<id>/openprofile.md` (public fields only), and adding one with a website imports its details from that site's `/.well-known/openprofile.md` when it publishes one.
+
 ## Fit and drafts
 
 The niche filter keeps the model to the bids that could matter. The model (c0mpute first via `@profullstack/ai-providers`, Anthropic/OpenAI fallback, short c0mpute timeout) returns a 0-100 score, verdict, requirements, forms and registrations. Brand-name license/renewal/maintenance buys are capped at 45 (they need an authorized reseller). 60+ gets a draft in three small parts; 40-59 gets a "worth a bid?" card. Drafts never contain a price, and only list forms whose names appear in what was read.

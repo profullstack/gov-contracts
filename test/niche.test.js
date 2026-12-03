@@ -217,7 +217,7 @@ test('HTTP: profile is public, edits need the operator key and re-screen; niche 
   assert.deepEqual(pj.data.via, { 'c0mpute:cli': 1 });
 
   const page = await (await app.request('/profile')).text();
-  assert.match(page, /Our niches/);
+  assert.match(page, /Organizations and niches/);
   assert.match(page, /acme\.example/);
   const sols = await (await app.request('/solicitations')).text();
   assert.match(sols, /Only bids in our niches/);

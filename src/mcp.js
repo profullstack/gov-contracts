@@ -12,9 +12,11 @@ import { listSources } from './sources/index.js';
 import { publicSolicitation, startDraft } from './service.js';
 import { ingestDigest } from './pipeline.js';
 import { applyPages, buildProfile, crawlRunning, getProfile, rescreen, saveProfile, searchPages } from './profile.js';
+import { createOrg, deleteOrg, getOrg, listOrgs, publicOrg, renameOrg, saveCompany, setDefaultOrg } from './orgs.js';
+import { NICHE_LIBRARY } from './niche.js';
 import { cancelSubmission, resumeSubmission, startSubmission } from './submit.js';
 import {
-  documentsFor, getProposal, getSolicitation, getSubmission, latestProposal, listInterventions, nicheCounts, resolveIntervention, searchSolicitations, stats,
+  documentsFor, getProposal, getSolicitation, getSubmission, latestProposal, listInterventions, nicheCounts, orgCounts, resolveIntervention, searchSolicitations, stats,
 } from './store.js';
 import { VERSION } from './version.js';
 
@@ -25,7 +27,7 @@ const NEED_KEY = 'Operator tool: send the gov-contracts operator key as "Authori
 export const TOOL_NAMES = [
   'search_solicitations', 'get_solicitation', 'list_sources', 'stats',
   'list_interventions', 'get_proposal', 'resolve_intervention', 'draft_proposal', 'ingest_digest',
-  'get_profile', 'search_profile_pages', 'crawl_profile', 'update_profile',
+  'get_profile', 'search_profile_pages', 'crawl_profile', 'update_profile', 'list_orgs', 'save_org', 'delete_org',
   'submit_bid', 'get_submission', 'continue_submission', 'cancel_submission',
 ];
 
@@ -52,10 +54,10 @@ export function buildMcpServer({ isOperator = false } = {}) {
     description: 'Open government solicitations. Filter by keyword, level (federal|state|county|city), source (sam|lacounty|digest) and niche ("in" = any of our niches, the default; a niche name from get_profile; "out"; "all"). Ordered by fit (operators) or due date.',
     inputSchema: {
       q: z.string().optional(), level: z.enum(['federal', 'state', 'county', 'city']).optional(), source: z.enum(['sam', 'lacounty', 'digest']).optional(),
-      niche: z.string().max(80).optional(), order: z.enum(['fit', 'due', 'new', 'niche']).optional(), limit: z.number().int().min(1).max(100).optional(),
+      niche: z.string().max(80).optional(), org: z.string().max(40).optional().describe('organization id from list_orgs: only its bids'), order: z.enum(['fit', 'due', 'new', 'niche']).optional(), limit: z.number().int().min(1).max(100).optional(),
     },
     annotations: { readOnlyHint: true },
-  }, pub(({ q, level, source, niche, order, limit }) => searchSolicitations({ q, level, source, niche: niche || 'in', order: order || (isOperator ? 'fit' : 'due'), limit: limit || 25 }).map((s) => publicSolicitation(s, isOperator))));
+  }, pub(({ q, level, source, niche, org, order, limit }) => searchSolicitations({ q, level, source, niche: niche || 'in', org: org && getOrg(org) ? org : undefined, order: order || (isOperator ? 'fit' : 'due'), limit: limit || 25 }).map((s) => publicSolicitation(s, isOperator))));
 
   server.registerTool('get_solicitation', {
     description: 'One solicitation by id (e.g. "sam:<notice id>", "lacounty:50629"), with the documents read for it.',
@@ -113,9 +115,9 @@ export function buildMcpServer({ isOperator = false } = {}) {
 
   server.registerTool('get_profile', {
     description: "The bidder's niche profile, read from its own website: niches with keywords, NAICS codes, what is never a fit, and how many open bids fall in each niche. Bids are filtered by it.",
-    inputSchema: {},
+    inputSchema: { org: z.string().max(40).optional().describe('organization id from list_orgs; the default organization when omitted') },
     annotations: { readOnlyHint: true },
-  }, pub(() => ({ ...getProfile(), crawling: crawlRunning(), niche_counts: nicheCounts() })));
+  }, pub(({ org }) => ({ ...getProfile(org && getOrg(org) ? org : undefined), crawling: crawlRunning(), niche_counts: nicheCounts(org && getOrg(org) ? org : undefined) })));
 
   server.registerTool('search_profile_pages', {
     description: "Full-text search over the bidder's indexed website pages (evidence for a capability claim in a proposal).",
@@ -127,13 +129,15 @@ export function buildMcpServer({ isOperator = false } = {}) {
     description: "Operator: re-read a website (c0mpute crawl.fetch first, direct fallback), derive the niches with a model and re-screen every open bid. Runs in the background; poll get_profile. Pass pages instead to use pages you already read.",
     inputSchema: {
       domain: z.string().max(253),
+      org: z.string().max(40).optional().describe('organization id; the default organization when omitted'),
       max_pages: z.number().int().min(1).max(200).optional(),
       pages: z.array(z.object({ url: z.string(), title: z.string().optional(), description: z.string().optional(), headings: z.array(z.string()).optional(), text: z.string().optional(), via: z.string().optional() })).max(200).optional(),
     },
-  }, op(async ({ domain, max_pages, pages }) => {
-    if (pages?.length) return applyPages(domain, pages);
+  }, op(async ({ domain, org, max_pages, pages }) => {
+    const orgId = org && getOrg(org) ? org : undefined;
+    if (pages?.length) return applyPages(domain, pages, { orgId });
     if (crawlRunning()) return { status: 'already running', domain: crawlRunning() };
-    buildProfile(domain, { maxPages: max_pages }).catch((e) => console.error('profile crawl failed', String(e?.message || e).slice(0, 200)));
+    buildProfile(domain, { maxPages: max_pages, orgId }).catch((e) => console.error('profile crawl failed', String(e?.message || e).slice(0, 200)));
     return { status: 'crawling', domain };
   }));
 
@@ -143,12 +147,48 @@ export function buildMcpServer({ isOperator = false } = {}) {
       niches: z.array(z.object({ name: z.string(), keywords: z.array(z.string()), enabled: z.boolean().optional() })).max(20).optional(),
       naics: z.array(z.string()).max(20).optional(), negative_keywords: z.array(z.string()).max(120).optional(),
       not_a_fit: z.array(z.string()).max(12).optional(), summary: z.string().max(1500).optional(),
+      org: z.string().max(40).optional().describe('organization id; the default organization when omitted'),
     },
-  }, op((edits) => {
-    const cur = getProfile();
+  }, op(({ org, ...edits }) => {
+    const orgId = org && getOrg(org) ? org : undefined;
+    const cur = getProfile(orgId);
     const clean = Object.fromEntries(Object.entries(edits).filter(([, v]) => v !== undefined));
-    const p = saveProfile({ ...cur, ...clean, source: cur.source?.startsWith('site:') && !cur.source.endsWith('+edited') ? `${cur.source}+edited` : cur.source });
-    return { profile: p, screened: rescreen(p) };
+    const p = saveProfile({ ...cur, ...clean, source: cur.source?.startsWith('site:') && !cur.source.endsWith('+edited') ? `${cur.source}+edited` : cur.source === 'new' ? 'custom' : cur.source }, orgId);
+    return { org: cur.org_id, profile: p, screened: rescreen() };
+  }));
+
+  server.registerTool('list_orgs', {
+    description: 'The organizations that bid from here (one instance can bid as several companies or lines of business), each with its niches, NAICS codes and open bid count. Operators also get company details (EIN, UEI, CAGE, address, contact) and what is still missing for most bids.',
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  }, pub(() => { const n = orgCounts(); return listOrgs().map((o) => ({ ...publicOrg(o, isOperator), open_bids: n[o.id] || 0 })); }));
+
+  server.registerTool('save_org', {
+    description: 'Operator: add an organization (no id) or edit one (id). `niches` picks starting niches by library name (for example "Sales and lead generation"); with a `domain`, call crawl_profile with the returned id to read its website for niches. `company` sets details such as legal_name, ein, uei, cage, street, city, state, zip, contact_name, contact_email, phone, certifications; an empty string removes a field. Re-screens open bids.',
+    inputSchema: {
+      id: z.string().max(40).optional(), name: z.string().max(120).optional(), domain: z.string().max(253).optional(),
+      niches: z.array(z.string().max(80)).max(20).optional(), company: z.record(z.string(), z.union([z.string(), z.boolean()])).optional(), make_default: z.boolean().optional(),
+    },
+  }, op(({ id, name, domain, niches, company, make_default }) => {
+    let o;
+    if (id) {
+      if (!getOrg(id)) throw new Error('no such organization');
+      if (company) saveCompany(id, company);
+      if (name !== undefined || domain !== undefined) renameOrg(id, { name, domain });
+      o = getOrg(id);
+    } else {
+      o = createOrg({ name, domain, niches: niches || [], company: company || {} }, { library: NICHE_LIBRARY });
+    }
+    if (make_default) setDefaultOrg(o.id);
+    return { org: publicOrg(getOrg(o.id), true), screened: rescreen() };
+  }));
+
+  server.registerTool('delete_org', {
+    description: 'Operator: remove an organization (never the default one). Its bids go back to whichever remaining organization they match.',
+    inputSchema: { id: z.string().max(40) },
+  }, op(({ id }) => {
+    if (!deleteOrg(id)) throw new Error('no such organization');
+    return { deleted: id, screened: rescreen() };
   }));
 
   server.registerTool('submit_bid', {

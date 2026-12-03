@@ -7,6 +7,7 @@
  * `logo` (a PNG path).
  */
 import { fileURLToPath } from 'node:url';
+import { currentOrg } from './niche.js';
 
 export const MEDIA_KIT = {
   name: 'Profullstack, Inc.',
@@ -30,7 +31,26 @@ const parse = (s) => {
 
 /** Brand for documents: media kit, then GOV_COMPANY contact details, then GOV_BRAND. */
 export function brand(env = process.env) {
-  const c = parse(env.GOV_COMPANY);
+  const org = currentOrg();
+  const envC = parse(env.GOV_COMPANY);
+  // Another organization gets its own letterhead: its name and details, no Profullstack mark or boilerplate.
+  if (!org.isDefault) {
+    const oc = org.company || {};
+    const name = oc.legal_name || org.name;
+    const niches = org.profile.niches.filter((n) => n.enabled !== false).map((n) => n.name);
+    return {
+      name,
+      short_name: oc.dba || name.replace(/,?\s+(inc|llc|l\.l\.c|corp|corporation|co|ltd)\.?$/i, ''),
+      tagline: oc.tagline || niches.slice(0, 2).join(' and ') || '',
+      location: oc.city && oc.state ? `${oc.city}, ${oc.state}` : '',
+      website: String(oc.website || org.domain || '').replace(/^https?:\/\//, '').replace(/\/$/, ''),
+      contact_name: oc.contact_name || '', contact_title: oc.contact_title || '', email: oc.contact_email || '', phone: oc.phone || '',
+      boilerplate: oc.boilerplate || org.profile.summary,
+      colors: MEDIA_KIT.colors,
+      logo: null,
+    };
+  }
+  const c = { ...envC, ...(org.company || {}) };
   const b = parse(env.GOV_BRAND);
   const fromCompany = {
     ...(c.legal_name ? { name: c.legal_name } : {}),
@@ -38,6 +58,8 @@ export function brand(env = process.env) {
     ...(c.contact_name ? { contact_name: c.contact_name } : {}),
     ...(c.contact_title ? { contact_title: c.contact_title } : {}),
     ...(c.contact_email ? { email: c.contact_email } : {}),
+    ...(c.tagline ? { tagline: c.tagline } : {}),
+    ...(c.boilerplate ? { boilerplate: c.boilerplate } : {}),
     ...(c.phone ? { phone: c.phone } : {}),
     ...(c.city && c.state ? { location: `${c.city}, ${c.state}` } : {}),
   };

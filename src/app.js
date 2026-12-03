@@ -10,7 +10,9 @@ import {
 } from './pages.js';
 import { streamSSE } from 'hono/streaming';
 import { applyPages, buildProfile, crawlRunning, getProfile, pagesFor, rescreen, saveProfile, searchPages } from './profile.js';
-import { NICHE_LIBRARY } from './niche.js';
+import { NICHE_LIBRARY, withOrg } from './niche.js';
+import { COMPANY_FIELDS, companyFromOpenProfile, createOrg, defaultOrg, deleteOrg, getOrg, listOrgs, missingForBids, orgToOpenProfile, publicOrg, renameOrg, saveCompany, setDefaultOrg } from './orgs.js';
+import { http } from './http.js';
 import { markdownToPdf } from './pdf.js';
 import { cancelSubmission, resumeSubmission, startSubmission, cleanForBuyer } from './submit.js';
 import { getDaemon, ingestDigest, ingestSource, workTick } from './pipeline.js';
@@ -18,7 +20,7 @@ import { publicSolicitation, startDraft } from './service.js';
 import { listSources } from './sources/index.js';
 import {
   documentsFor, failInterruptedSubmissions, getIntervention, getProposal, getSolicitation, getSubmission, latestProposal, latestSubmission, latestSubmissionsFor,
-  listInterventions, listRegistrations, listSubmissions, logRun, nicheCounts, openDb, resolveIntervention, searchSolicitations, stats, submissionEvents,
+  listInterventions, listRegistrations, listSubmissions, logRun, nicheCounts, orgCounts, openDb, resolveIntervention, searchSolicitations, stats, submissionEvents,
 } from './store.js';
 import { HUMAN_ONLY, NEEDS_AUTHORIZATION } from './safety.js';
 import { VERSION } from './version.js';
@@ -86,7 +88,7 @@ app.use('*', async (c, next) => {
   if (c.req.path.startsWith('/api/') || c.req.path === '/mcp') {
     c.header('access-control-allow-origin', '*');
     c.header('access-control-allow-headers', 'content-type, authorization, mcp-session-id, mcp-protocol-version');
-    c.header('access-control-allow-methods', 'GET, POST, OPTIONS');
+    c.header('access-control-allow-methods', 'GET, POST, PUT, DELETE, OPTIONS');
     c.header('access-control-expose-headers', 'mcp-session-id');
   }
 });
@@ -118,9 +120,10 @@ app.get('/solicitations', (c) => {
   const isOp = !!operator(c);
   const { q, level, source } = c.req.query();
   const niche = c.req.query('niche') ?? 'in';
-  const rows = searchSolicitations({ q, level, source, niche, order: isOp ? 'fit' : 'due', limit: 200 }).map((s) => publicSolicitation(s, isOp));
+  const org = orgParam(c);
+  const rows = searchSolicitations({ q, level, source, niche, org, order: isOp ? 'fit' : 'due', limit: 200 }).map((s) => publicSolicitation(s, isOp));
   const subs = isOp ? latestSubmissionsFor(rows.map((s) => s.id)) : {};
-  return html(c, solicitationsPage({ rows, q, level, source, niche, subs, niches: nicheCounts(), profile: getProfile(), signedIn: me(c), isOperator: isOp }));
+  return html(c, solicitationsPage({ rows, q, level, source, niche, org, orgs: orgList(false), subs, niches: nicheCounts(org || undefined), profile: getProfile(org || undefined), signedIn: me(c), isOperator: isOp }));
 });
 
 app.get('/s/:id', async (c) => {
@@ -166,7 +169,7 @@ app.get('/submissions/:id', async (c) => {
   const s = getSolicitation(b.solicitation_id);
   if (pdf) {
     if (!b.final_markdown) return c.text('No final proposal yet.', 404);
-    return c.body(markdownToPdf(cleanForBuyer(b.final_markdown, s), { title: `Proposal: ${s.title}` }), 200, {
+    return c.body(withOrg(s.org_id, () => markdownToPdf(cleanForBuyer(b.final_markdown, s), { title: `Proposal: ${s.title}` })), 200, {
       'content-type': 'application/pdf',
       'content-disposition': `inline; filename="proposal-${String(s.number || s.id).replace(/[^\w.-]+/g, '-')}.pdf"`,
       'cache-control': 'no-store',
@@ -242,13 +245,14 @@ app.get('/queue', (c) => {
   if (!op) return needOperatorPage(c);
   const status = ['open', 'done', 'dismissed', 'all'].includes(c.req.query('status')) ? c.req.query('status') : 'open';
   const niche = c.req.query('niche') || 'in';
-  const all = listInterventions({ status: 'all', niche, limit: 500 });
+  const org = orgParam(c);
+  const all = listInterventions({ status: 'all', niche, org, limit: 500 });
   const counts = { open: 0, done: 0, dismissed: 0, all: all.length };
   for (const i of all) counts[i.status]++;
   const hidden = niche === 'all' ? 0 : listInterventions({ status, niche: 'all', limit: 500 }).length - (status === 'all' ? all.length : counts[status]);
   const items = status === 'all' ? all : all.filter((i) => i.status === status);
   const subs = latestSubmissionsFor([...new Set(items.map((i) => i.solicitation_id).filter(Boolean))]);
-  return html(c, queuePage({ items, status, counts, niche, hidden, niches: nicheCounts(), profile: getProfile(), account: op, subs }));
+  return html(c, queuePage({ items, status, counts, niche, org, orgs: orgList(true), hidden, niches: nicheCounts(org || undefined), profile: getProfile(org || undefined), account: op, subs }));
 });
 
 app.post('/queue/:id', async (c) => {
@@ -275,41 +279,96 @@ app.get('/p/:id', async (c) => {
   return html(c, proposalPage({ p, s: getSolicitation(p.solicitation_id), account: op }));
 });
 
+/** ?org=<id> when it names a real organization, else '' (all orgs / the default). */
+const orgParam = (c, v = c.req.query('org')) => (v && getOrg(String(v)) ? String(v) : '');
+const orgList = (isOp) => { const n = orgCounts(); return listOrgs().map((o) => ({ ...publicOrg(o, isOp), open_bids: n[o.id] || 0 })); };
+
 app.get('/profile', (c) => {
   const isOp = !!operator(c);
-  const p = getProfile();
-  return html(c, profilePage({ p, pages: pagesFor(p.domain || ''), running: crawlRunning(), library: NICHE_LIBRARY, isOperator: isOp, signedIn: me(c), notice: c.req.query('notice') }));
+  const org = getOrg(orgParam(c)) || defaultOrg();
+  const p = getProfile(org.id);
+  return html(c, profilePage({
+    p, org: publicOrg(org, isOp), orgs: orgList(isOp), fields: COMPANY_FIELDS, counts: nicheCounts(org.id),
+    pages: pagesFor(p.domain || ''), running: crawlRunning(), library: NICHE_LIBRARY, isOperator: isOp, signedIn: me(c), notice: c.req.query('notice'),
+  }));
+});
+
+app.get('/orgs/:id/openprofile.md', (c) => {
+  const o = getOrg(c.req.param('id'));
+  if (!o) return c.text('No such organization.', 404);
+  return c.body(orgToOpenProfile(o, { site: SITE }), 200, { 'content-type': 'text/markdown; charset=utf-8' });
 });
 
 /** Start a crawl in the background; the page shows "reading" until it finishes. */
-function startCrawl(domain, maxPages) {
+function startCrawl(domain, maxPages, orgId) {
   if (crawlRunning()) return { status: 'already running', domain: crawlRunning() };
-  buildProfile(domain, { maxPages }).catch((e) => console.error('profile crawl failed', String(e?.message || e).slice(0, 200)));
-  return { status: 'crawling', domain, note: 'Reading the site, then deriving niches (1-5 minutes). GET /api/v1/profile for the result.' };
+  if (!domain) throw Object.assign(new Error('this organization has no website; give a domain'), { status: 400 });
+  buildProfile(domain, { maxPages, orgId }).catch((e) => console.error('profile crawl failed', String(e?.message || e).slice(0, 200)));
+  return { status: 'crawling', org: orgId || defaultOrg().id, domain, note: 'Reading the site, then deriving niches (1-5 minutes). GET /api/v1/profile for the result.' };
+}
+
+/** A new org; with a domain its site is read (and its OpenProfile.md, when it publishes one) for niches and details. */
+async function addOrg({ name, domain, niches, company }) {
+  let found = {};
+  const host = String(domain || '').replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
+  if (host && process.env.GOV_OFFLINE !== '1') {
+    try {
+      const r = await http().text(`https://${host}/.well-known/openprofile.md`, { accept: 'text/markdown,text/plain' });
+      if (r.status < 400 && /^#\s/m.test(r.text) && !/<html/i.test(r.text.slice(0, 500))) found = companyFromOpenProfile(r.text);
+    } catch { /* most sites publish none */ }
+  }
+  const o = createOrg({ name, domain: host, niches, company: { ...found, ...(company || {}) } }, { library: NICHE_LIBRARY });
+  rescreen();
+  let crawl = null;
+  if (host) { try { crawl = startCrawl(host, Number(process.env.PROFILE_MAX_PAGES || 40), o.id); } catch { /* another crawl is running; "Read the site" later */ } }
+  return { org: o, crawl, imported: Object.keys(found) };
 }
 
 app.post('/profile', async (c) => {
   if (!operator(c)) return needOperatorPage(c);
   const f = await c.req.parseBody({ all: true });
   const one = (k) => (Array.isArray(f[k]) ? f[k][0] : f[k]);
-  if (one('action') === 'crawl') {
-    try { startCrawl(String(one('domain') || getProfile().domain || ''), Number(one('max_pages') || 40)); } catch (e) { return c.redirect(`/profile?notice=${encodeURIComponent(e.message)}`, 303); }
-    return c.redirect('/profile?notice=Reading+the+site', 303);
+  const org = getOrg(orgParam(c, one('org'))) || defaultOrg();
+  const back = (notice, id = org.id) => c.redirect(`/profile?org=${encodeURIComponent(id)}&notice=${encodeURIComponent(notice)}`, 303);
+  const action = String(one('action') || 'niches');
+  try {
+    if (action === 'add_org') {
+      const r = await addOrg({ name: one('name'), domain: one('domain'), niches: [].concat(f.niches || []).map(String) });
+      return back(`Added ${r.org.name}.${r.crawl?.status === 'crawling' ? ' Reading its website for niches now.' : ''}${r.imported.length ? ` Imported ${r.imported.length} details from its OpenProfile.` : ''} Fill in the company details below.`, r.org.id);
+    }
+    if (action === 'delete_org') { deleteOrg(org.id); const r = rescreen(); return back(`Removed ${org.name}. ${r.in_niche} open bids remain in a niche.`, defaultOrg().id); }
+    if (action === 'default_org') { setDefaultOrg(org.id); rescreen(); return back(`${org.name} is now the default organization.`); }
+    if (action === 'company') {
+      const patch = Object.fromEntries(COMPANY_FIELDS.map((fl) => [fl.key, fl.type === 'bool' ? (one(fl.key) ? 'true' : 'false') : String(one(fl.key) ?? '')]));
+      const o = saveCompany(org.id, patch);
+      if (one('org_name') || one('org_domain') !== undefined) renameOrg(org.id, { name: one('org_name') || o.name, domain: one('org_domain') });
+      const missing = missingForBids(getOrg(org.id));
+      return back(missing.length ? `Saved. Still missing for most bids: ${missing.join(', ')}.` : 'Saved. Company details are complete.');
+    }
+    if (action === 'crawl') {
+      startCrawl(String(one('domain') || org.domain || ''), Number(one('max_pages') || 40), org.id);
+      return back('Reading the site');
+    }
+  } catch (e) {
+    return back(String(e?.message || e).slice(0, 200));
   }
-  const cur = getProfile();
+  const cur = getProfile(org.id);
   const on = new Set([].concat(f.enabled || []).map(String));
-  const niches = cur.niches.map((n, i) => ({ ...n, enabled: on.has(String(i)), keywords: String(one(`kw_${i}`) ?? n.keywords.join(', ')).split(',').map((x) => x.trim()).filter(Boolean) }));
+  const niches = cur.niches.map((n, i) => ({ ...n, enabled: on.has(String(i)), keywords: String(one(`kw_${i}`) ?? n.keywords.join(', ')).split(',').map((x) => x.trim()).filter(Boolean) }))
+    .filter((n) => n.name !== 'Not set yet');
   const addName = String(one('new_name') || '').trim();
   const addKw = String(one('new_keywords') || '').split(',').map((x) => x.trim()).filter(Boolean);
   const lib = NICHE_LIBRARY.find((l) => l.name === addName);
   if (addName && (addKw.length || lib)) niches.push({ name: addName, keywords: addKw.length ? addKw : lib.keywords, enabled: true });
-  const p = saveProfile({
-    ...cur, niches, source: cur.source?.startsWith('site:') ? `${cur.source}+edited` : cur.source,
-    naics: String(one('naics') ?? cur.naics.join(', ')).split(/[,\s]+/).filter(Boolean),
+  const naics = String(one('naics') ?? cur.naics.join(', ')).split(/[,\s]+/).filter((x) => x && x !== '000000');
+  saveProfile({
+    ...cur, niches: niches.length ? niches : cur.niches, source: cur.source?.startsWith('site:') && !cur.source.endsWith('+edited') ? `${cur.source}+edited` : cur.source === 'new' ? 'custom' : cur.source,
+    naics: naics.length ? naics : [...new Set([...(lib?.naics || []), ...cur.naics])],
     negative_keywords: String(one('negative') ?? cur.negative_keywords.join(', ')).split(',').map((x) => x.trim()).filter(Boolean),
-  });
-  const r = rescreen(p);
-  return c.redirect(`/profile?notice=${encodeURIComponent(`Saved. ${r.in_niche} of ${r.checked} open bids are in your niches (${r.entered} added, ${r.left} filtered out).`)}`, 303);
+  }, org.id);
+  const r = rescreen();
+  const mine = orgCounts()[org.id] || 0;
+  return back(`Saved. ${mine} open bids match ${org.name} (${r.in_niche} of ${r.checked} match an organization; ${r.entered} added, ${r.left} filtered out).`);
 });
 
 app.get('/docs', (c) => html(c, docsPage({ signedIn: me(c) })));
@@ -322,7 +381,7 @@ const needOp = (c) => json(c, { error: { code: 'operator_only', message: 'Send A
 app.get('/api/v1/solicitations', (c) => {
   const isOp = !!operator(c);
   const { q, level, source, order, limit, offset, status, min_fit, niche } = c.req.query();
-  const rows = searchSolicitations({ q, level, source, niche, order: order || (isOp ? 'fit' : 'due'), limit, offset, status: isOp ? status : undefined, minFit: isOp && min_fit ? Number(min_fit) : null });
+  const rows = searchSolicitations({ q, level, source, niche, org: orgParam(c), order: order || (isOp ? 'fit' : 'due'), limit, offset, status: isOp ? status : undefined, minFit: isOp && min_fit ? Number(min_fit) : null });
   return json(c, { data: rows.map((s) => publicSolicitation(s, isOp)), meta: { count: rows.length, version: VERSION } });
 });
 app.get('/api/v1/solicitations/:id', (c) => {
@@ -332,32 +391,71 @@ app.get('/api/v1/solicitations/:id', (c) => {
   const p = isOp ? latestProposal(s.id) : null;
   return json(c, { data: { ...publicSolicitation(s, isOp), documents: documentsFor(s.id, { withText: false }), ...(p ? { proposal: { id: p.id, version: p.version, status: p.status } } : {}) } });
 });
+app.get('/api/v1/orgs', (c) => json(c, { data: orgList(!!operator(c)) }));
+app.get('/api/v1/orgs/:id', (c) => {
+  const o = getOrg(c.req.param('id'));
+  if (!o) return json(c, { error: { code: 'not_found' } }, 404);
+  const isOp = !!operator(c);
+  return json(c, { data: { ...publicOrg(o, isOp), open_bids: orgCounts()[o.id] || 0, profile: getProfile(o.id), niche_counts: nicheCounts(o.id), openprofile: `${SITE}orgs/${encodeURIComponent(o.id)}/openprofile.md` } });
+});
+/** New organization: {name, domain?, niches?: [library niche names], company?: {ein, uei, ...}}. Its website is read for niches. */
+app.post('/api/v1/orgs', async (c) => {
+  if (!operator(c)) return needOp(c);
+  const b = await c.req.json().catch(() => ({}));
+  try {
+    const r = await addOrg({ name: b.name, domain: b.domain, niches: Array.isArray(b.niches) ? b.niches : [], company: b.company });
+    return json(c, { data: { ...publicOrg(r.org, true), crawl: r.crawl, imported_from_openprofile: r.imported } }, 201);
+  } catch (e) { return json(c, { error: { code: 'bad_request', message: String(e?.message || e).slice(0, 300) } }, e.status || 400); }
+});
+/** Edit: {name?, domain?, company?: {...} ('' removes a field), default?: true}. */
+app.put('/api/v1/orgs/:id', async (c) => {
+  if (!operator(c)) return needOp(c);
+  const id = c.req.param('id');
+  if (!getOrg(id)) return json(c, { error: { code: 'not_found' } }, 404);
+  const b = await c.req.json().catch(() => ({}));
+  try {
+    if (b.company && typeof b.company === 'object') saveCompany(id, b.company);
+    if (b.name !== undefined || b.domain !== undefined) renameOrg(id, { name: b.name, domain: b.domain });
+    if (b.default === true) { setDefaultOrg(id); rescreen(); }
+    return json(c, { data: publicOrg(getOrg(id), true) });
+  } catch (e) { return json(c, { error: { code: 'bad_request', message: String(e?.message || e).slice(0, 300) } }, e.status || 400); }
+});
+app.delete('/api/v1/orgs/:id', (c) => {
+  if (!operator(c)) return needOp(c);
+  try {
+    if (!deleteOrg(c.req.param('id'))) return json(c, { error: { code: 'not_found' } }, 404);
+    return json(c, { data: { deleted: true, screened: rescreen() } });
+  } catch (e) { return json(c, { error: { code: 'bad_request', message: e.message } }, 400); }
+});
 app.get('/api/v1/profile', (c) => {
-  const p = getProfile();
-  return json(c, { data: { ...p, crawling: crawlRunning(), niche_counts: nicheCounts(), ...(operator(c) ? { pages: pagesFor(p.domain || '') } : {}) } });
+  const o = getOrg(orgParam(c)) || defaultOrg();
+  const p = getProfile(o.id);
+  return json(c, { data: { ...p, crawling: crawlRunning(), niche_counts: nicheCounts(listOrgs().length > 1 ? o.id : undefined), ...(operator(c) ? { pages: pagesFor(p.domain || '') } : {}) } });
 });
 app.get('/api/v1/profile/search', (c) => json(c, { data: searchPages(c.req.query('q'), { limit: c.req.query('limit') }) }));
 app.post('/api/v1/profile/crawl', async (c) => {
   if (!operator(c)) return needOp(c);
   const b = await c.req.json().catch(() => ({}));
-  try { return json(c, { data: startCrawl(String(b.domain || getProfile().domain || ''), Number(b.max_pages || 40)) }, 202); } catch (e) { return json(c, { error: { code: 'bad_request', message: e.message } }, 400); }
+  const o = getOrg(orgParam(c, b.org)) || defaultOrg();
+  try { return json(c, { data: startCrawl(String(b.domain || o.domain || getProfile(o.id).domain || ''), Number(b.max_pages || 40), o.id) }, 202); } catch (e) { return json(c, { error: { code: 'bad_request', message: e.message } }, 400); }
 });
-/** Pages read elsewhere (the CLI's local c0mpute spider): {domain, pages: [{url, title, description, headings, text, via}]}. */
+/** Pages read elsewhere (the CLI's local c0mpute spider): {domain, org?, pages: [{url, title, description, headings, text, via}]}. */
 app.post('/api/v1/profile/pages', async (c) => {
   if (!operator(c)) return needOp(c);
   const b = await c.req.json().catch(() => ({}));
   const pages = Array.isArray(b.pages) ? b.pages.filter((p) => p && typeof p.url === 'string').slice(0, 200) : [];
   if (!b.domain || !pages.length) return json(c, { error: { code: 'bad_request', message: 'Send {"domain": "...", "pages": [{"url", "title", "text", ...}]}' } }, 400);
   if (crawlRunning()) return json(c, { error: { code: 'busy', message: `already reading ${crawlRunning()}` } }, 409);
-  try { return json(c, { data: await applyPages(String(b.domain), pages) }); } catch (e) { logRun('profile', false, String(e?.message || e).slice(0, 300)); return json(c, { error: { code: 'failed', message: String(e?.message || e).slice(0, 300) } }, 502); }
+  try { return json(c, { data: await applyPages(String(b.domain), pages, { orgId: orgParam(c, b.org) || undefined }) }); } catch (e) { logRun('profile', false, String(e?.message || e).slice(0, 300)); return json(c, { error: { code: 'failed', message: String(e?.message || e).slice(0, 300) } }, 502); }
 });
-/** Edit: {niches?, naics?, negative_keywords?, not_a_fit?, summary?}. Re-screens open bids. */
+/** Edit: {org?, niches?, naics?, negative_keywords?, not_a_fit?, summary?}. Re-screens open bids. */
 app.put('/api/v1/profile', async (c) => {
   if (!operator(c)) return needOp(c);
   const b = await c.req.json().catch(() => ({}));
-  const cur = getProfile();
-  const p = saveProfile({ ...cur, ...['niches', 'naics', 'negative_keywords', 'not_a_fit', 'summary', 'capabilities', 'company'].reduce((a, k) => (b[k] !== undefined ? { ...a, [k]: b[k] } : a), {}), source: cur.source?.startsWith('site:') && !cur.source.endsWith('+edited') ? `${cur.source}+edited` : cur.source });
-  return json(c, { data: { profile: p, screened: rescreen(p) } });
+  const o = getOrg(orgParam(c, b.org)) || defaultOrg();
+  const cur = getProfile(o.id);
+  const p = saveProfile({ ...cur, ...['niches', 'naics', 'negative_keywords', 'not_a_fit', 'summary', 'capabilities', 'company'].reduce((a, k) => (b[k] !== undefined ? { ...a, [k]: b[k] } : a), {}), source: cur.source?.startsWith('site:') && !cur.source.endsWith('+edited') ? `${cur.source}+edited` : cur.source === 'new' ? 'custom' : cur.source }, o.id);
+  return json(c, { data: { org: o.id, profile: p, screened: rescreen() } });
 });
 app.get('/api/v1/sources', async (c) => json(c, { data: await listSources() }));
 app.get('/api/v1/stats', (c) => json(c, { data: stats() }));
@@ -365,7 +463,7 @@ app.get('/api/v1/rules', (c) => json(c, { data: { needs_operator_click: NEEDS_AU
 
 app.get('/api/v1/interventions', (c) => {
   if (!operator(c)) return needOp(c);
-  return json(c, { data: listInterventions({ status: c.req.query('status') || 'open', kind: c.req.query('kind'), niche: c.req.query('niche') || 'all' }) });
+  return json(c, { data: listInterventions({ status: c.req.query('status') || 'open', kind: c.req.query('kind'), niche: c.req.query('niche') || 'all', org: orgParam(c) }) });
 });
 app.get('/api/v1/interventions/:id', (c) => {
   if (!operator(c)) return needOp(c);
