@@ -8,6 +8,7 @@ COPY package.json pnpm-lock.yaml ./
 RUN corepack enable && pnpm install --prod --frozen-lockfile && pnpm store prune
 COPY --chown=node:node src ./src
 COPY --chown=node:node bin ./bin
+COPY --chown=node:node assets ./assets
 RUN chmod -R a+rX /app && install -d -o node -g node -m 750 /data
 ENV NODE_ENV=production PORT=8080 HOST=0.0.0.0 DB_PATH=/data/gov-contracts.db NODE_NO_WARNINGS=1
 USER node

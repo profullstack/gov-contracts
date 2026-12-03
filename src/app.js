@@ -12,7 +12,7 @@ import { streamSSE } from 'hono/streaming';
 import { applyPages, buildProfile, crawlRunning, getProfile, pagesFor, rescreen, saveProfile, searchPages } from './profile.js';
 import { NICHE_LIBRARY } from './niche.js';
 import { markdownToPdf } from './pdf.js';
-import { cancelSubmission, resumeSubmission, startSubmission } from './submit.js';
+import { cancelSubmission, resumeSubmission, startSubmission, cleanForBuyer } from './submit.js';
 import { getDaemon, ingestDigest, ingestSource, workTick } from './pipeline.js';
 import { publicSolicitation, startDraft } from './service.js';
 import { listSources } from './sources/index.js';
@@ -166,7 +166,7 @@ app.get('/submissions/:id', async (c) => {
   const s = getSolicitation(b.solicitation_id);
   if (pdf) {
     if (!b.final_markdown) return c.text('No final proposal yet.', 404);
-    return c.body(markdownToPdf(b.final_markdown, { title: `Proposal: ${s.title}` }), 200, {
+    return c.body(markdownToPdf(cleanForBuyer(b.final_markdown, s), { title: `Proposal: ${s.title}` }), 200, {
       'content-type': 'application/pdf',
       'content-disposition': `inline; filename="proposal-${String(s.number || s.id).replace(/[^\w.-]+/g, '-')}.pdf"`,
       'cache-control': 'no-store',
