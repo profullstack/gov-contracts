@@ -125,6 +125,7 @@ DB_PATH=./data/gov.db OPERATOR_API_KEY=... C0MPUTE_API_KEY=... node src/server.j
 | `GOV_COMPANY` | JSON company profile for forms: legal_name, street, city, state, zip, contact_name, contact_email, phone, uei, ein... |
 | `GOV_PORTAL_LOGINS` | JSON `{"sam.gov": {"username","password"}, "*": {...}}` for portals we already have accounts on |
 | `GOV_PORTAL_NEW_PASSWORD` | password the agent uses when it creates a portal account |
+| `AGENT_MAX_STEPS` (120), `AGENT_HARD_STEPS` (360) | the agent's step budget is soft: it grows from the first to the second while the agent makes progress; when it is spent, or the agent repeats itself, the run pauses as `waiting_human` with the live browser open (finish it yourself or click Continue for a fresh budget) instead of failing |
 | `GOV_RATE_USD_HOUR` (150), `AGENT_C0MPUTE_TIMEOUT_MS` (20000), `SUBMIT_BROWSER_MINUTES` (180), `HANDOFF_WAIT_MS` (45 min) | pricing and agent tuning |
 
 Deploy: `sh deploy/deploy.sh` (c0mpute Apps, state in `/data`).
