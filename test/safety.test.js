@@ -36,8 +36,15 @@ test('the pipeline (ingest, read, score, draft) never starts a submission', () =
   }
 });
 
-test('source adapters and the HTTP read layer only ever GET', () => {
+test('source adapters and the HTTP read layer only ever read', () => {
   for (const { p, text } of SOURCE.filter(({ p }) => /src\/(sources\/|http\.js)/.test(p))) {
+    // One exception: TED's search API takes its (read-only) query as a POST body, to that one endpoint.
+    if (p.endsWith('sources/ted.js')) {
+      assert.equal((text.match(/method:\s*['"]POST/g) || []).length, 1, 'ted.js posts once');
+      assert.match(text, /SEARCH = 'https:\/\/api\.ted\.europa\.eu\/v3\/notices\/search'/);
+      assert.ok(!/method:\s*['"](PUT|PATCH|DELETE)/i.test(text));
+      continue;
+    }
     assert.ok(!/method:\s*['"](POST|PUT|PATCH|DELETE)/i.test(text), `${p} sends a write request`);
   }
 });

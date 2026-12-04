@@ -38,8 +38,24 @@ Where to look comes from Datamart's contracts registry (the Profullstack connect
 | SAM.gov contract opportunities | federal | Public search every 6 h (7 niche queries); the official Opportunities API instead when `SAM_API_KEY` is set. Full notice, NAICS, set-aside, contacts, up to 3 public PDF attachments read per notice. |
 | County of Los Angeles (LACoBids) | county | The county's open-solicitations CSV every 6 h. |
 | Forwarded bid digests (email) | any | `POST /api/v1/ingest/digest` or `gov-contracts digest < mail.txt`. MyGovWatch parsed exactly; other layouts by a model. Tracking links are dropped, never opened. |
+| UK Contracts Finder | national (GB) | Free OCDS search, last 7 days every 6 h (England, all values, below-threshold included). |
+| UK Find a Tender | national (GB) | Free OCDS release packages, last 14 days every 6 h, cursor-paged (UK-wide, above threshold). |
+| CanadaBuys open tender notices | national (CA) | The Government of Canada's open-data CSV every 12 h (~900 open tenders). |
+| Ireland via TED | national (IE) | The EU's TED Search API (anonymous; a read-only POST query), Irish contract notices, last 21 days every 12 h. |
 
-Cal eProcure and most city portals block automated reads; their bids arrive through digests, and the queue tells a person where to look.
+Cal eProcure and most city portals block automated reads; their bids arrive through digests, and the queue tells a person where to look. Not read yet: Australia (AusTender blocks automated reads of open tenders; its open API covers awards only) and New Zealand (GETS has no feed).
+
+### Bidding across borders
+
+Every foreign notice carries a verdict for a US supplier (`src/sources/intl.js`), shown as a pill and written into the notice so the fit step weighs it:
+
+| Country | US company can bid? | Register on |
+|---|---|---|
+| United Kingdom | Yes. Any supplier may bid under the Procurement Act 2023; on covered (GPA, above-threshold) tenders a US supplier has the same rights as a UK one. Below-threshold contracts may be reserved for UK suppliers or SMEs (flagged when the notice says so). | Central Digital Platform (Find a Tender), then the buyer's e-tendering portal |
+| Canada | Yes when the tender lists the WTO GPA (about 40%). CFTA-only tenders may favour Canadian suppliers; security-cleared work needs a Canadian sponsor. | CanadaBuys (SAP Business Network) |
+| Ireland | Yes: above-threshold EU tenders are open to GPA parties, the US included. | etenders.gov.ie |
+
+Bids abroad are priced in the buyer's currency (our USD rate at `FX_<CUR>`, rough defaults GBP 0.79, CAD 1.38, EUR 0.92), and the agents register on that country's portal.
 
 ## Our niches, read from our website
 

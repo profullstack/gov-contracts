@@ -15,6 +15,7 @@ import { makeAi } from './ai.js';
 import { runAgent } from './agent.js';
 import { browserConfigured, connect, rentBrowser, screenshot, stopBrowser } from './cbrowser.js';
 import { PROFILE } from './fit.js';
+import { currencyFor, formatMoney, fxRate } from './sources/intl.js';
 import { currentOrg, withOrg } from './niche.js';
 import { markdownToPdf } from './pdf.js';
 import { brand } from './brand.js';
@@ -23,7 +24,7 @@ import { draftOne } from './pipeline.js';
 import { vendorPortals } from './propose.js';
 import { DRAFT_BANNER, assertAuthorized } from './safety.js';
 import {
-  createSubmission, documentsFor, getRegistration, getSolicitation, getSubmission, latestProposal, latestSubmission, listInterventions,
+  createSubmission, documentsFor, listSubmissions, getRegistration, getSolicitation, getSubmission, latestProposal, latestSubmission, listInterventions,
   logSubmission, queueIntervention, resolveIntervention, setProposalStatus, setRegistration, setSubmission,
 } from './store.js';
 
@@ -81,12 +82,14 @@ export const PriceSchema = z.object({
 
 /** A firm price from the pricing structure and our rate (GOV_RATE_USD_HOUR, default $150). */
 export async function priceProposal(sol, proposal, { ai, env = process.env } = {}) {
-  const rate = Number(env.GOV_RATE_USD_HOUR || 150);
+  // Abroad the bid is priced in the buyer's currency: our USD rate at a rough FX rate (FX_<CUR> overrides).
+  const currency = currencyFor(sol);
+  const rate = Math.round(Number(env.GOV_RATE_USD_HOUR || 150) * fxRate(currency, env));
   const structure = proposal.body?.pricing_structure?.length ? proposal.body.pricing_structure : [{ item: 'Total firm-fixed price', unit: 'lot' }];
   if (ai) {
     try {
       const r = await ai.generateObject({
-        system: `You price government bids for ${PROFILE.company}, a small software/security/automation firm. Blended labor rate: $${rate}/hour. Estimate hours honestly from the scope, then price each line. Be competitive but never below cost. Answer with JSON only.`,
+        system: `You price government bids for ${PROFILE.company}, a small software/security/automation firm. Blended labor rate: ${formatMoney(rate, currency)}/hour. All amounts in ${currency}. Estimate hours honestly from the scope, then price each line. Be competitive but never below cost. Answer with JSON only.`,
         user: `Solicitation: ${sol.title} (${sol.agency || ''}), due ${sol.due_at || 'n/a'}.\nScope:\n${String(sol.description || '').slice(0, 3000)}\n\nOur approach:\n${String(proposal.body?.technical_approach || '').slice(0, 2500)}\n\nSchedule: ${String(proposal.body?.schedule || '').slice(0, 800)}\n\nPrice these lines: ${JSON.stringify(structure)}\nReturn lines (item, unit, qty, unit_price, total), the grand total and a one-paragraph basis (hours by phase).`,
         schema: PriceSchema,
         jsonSchema: z.toJSONSchema(PriceSchema),
@@ -97,18 +100,18 @@ export async function priceProposal(sol, proposal, { ai, env = process.env } = {
       });
       const p = r.object;
       const sum = p.lines.reduce((a, l) => a + (Number(l.total) || 0), 0);
-      if (p.total > 0) return { ...p, total: Math.round(sum > 0 ? sum : p.total), set_by: `ai:${r.provider}`, rate };
+      if (p.total > 0) return { ...p, total: Math.round(sum > 0 ? sum : p.total), set_by: `ai:${r.provider}`, rate, currency };
     } catch (e) {
       console.error('price failed', sol.id, String(e?.message || e).slice(0, 200));
     }
   }
   const hours = Number(env.GOV_DEFAULT_HOURS || 160);
-  return { lines: [{ item: structure[0].item, unit: structure[0].unit || 'lot', qty: 1, unit_price: hours * rate, total: hours * rate }], total: hours * rate, basis: `${hours} hours at $${rate}/hour (default estimate; no model answer).`, set_by: 'default', rate };
+  return { lines: [{ item: structure[0].item, unit: structure[0].unit || 'lot', qty: 1, unit_price: hours * rate, total: hours * rate }], total: hours * rate, basis: `${hours} hours at ${formatMoney(rate, currency)}/hour (default estimate; no model answer).`, set_by: 'default', rate, currency };
 }
 
 /* -------------------------------------------------------------- final text -- */
 
-const money = (n) => `$${Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+const money = (n, currency = 'USD') => formatMoney(n, currency || 'USD');
 
 /**
  * Text that must never reach a buyer: the 0.2.0 template's instructions,
@@ -145,7 +148,7 @@ export function finalMarkdown(sol, proposal, price, profile) {
     .replace(/^# Proposal draft: /m, '# Proposal: ')
     .replace(/\[TO (?:CONFIRM|WRITE)[^\]]*\]/g, '')
     .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
-  const table = `## Price\n\n| Item | Unit | Qty | Unit price | Total |\n|---|---|---|---|---|\n${price.lines.map((l) => `| ${l.item} | ${l.unit} | ${l.qty} | ${money(l.unit_price)} | ${money(l.total)} |`).join('\n')}\n| **Total firm-fixed price** | | | | **${money(price.total)}** |\n\n${price.basis}`;
+  const table = `## Price\n\n| Item | Unit | Qty | Unit price | Total |\n|---|---|---|---|---|\n${price.lines.map((l) => `| ${l.item} | ${l.unit} | ${l.qty} | ${money(l.unit_price, price.currency)} | ${money(l.total, price.currency)} |`).join('\n')}\n| **Total firm-fixed price** | | | | **${money(price.total, price.currency)}** |\n\n${price.basis}`;
   const at = md.search(/^## (Pricing|Price)\b.*$/m);
   if (at >= 0) {
     const rest = md.slice(at + 3);
@@ -171,14 +174,47 @@ export function startSubmission(solicitationId, auth, { price = null } = {}) {
   const prev = latestSubmission(solicitationId);
   if (prev && ACTIVE.includes(prev.status) && running.has(prev.id)) return prev;
   if (prev?.status === 'submitted') throw Object.assign(new Error(`already submitted (confirmation ${prev.confirmation || 'recorded'})`), { code: 'already_submitted' });
-  const manual = Number(price) > 0 ? { total: Number(price), lines: [{ item: 'Total firm-fixed price', unit: 'lot', qty: 1, unit_price: Number(price), total: Number(price) }], basis: 'Price set by the operator.', set_by: 'operator' } : null;
+  const manual = Number(price) > 0 ? { total: Number(price), lines: [{ item: 'Total firm-fixed price', unit: 'lot', qty: 1, unit_price: Number(price), total: Number(price) }], basis: 'Price set by the operator.', set_by: 'operator', currency: currencyFor(sol) } : null;
   const sub = createSubmission({ solicitation_id: solicitationId, authorized_by: auth.by, price: manual });
-  const p = runSubmission(sub.id).catch((e) => {
-    setSubmission(sub.id, { status: 'failed', error: String(e?.message || e).slice(0, 500) });
-    logSubmission(sub.id, { stage: 'error', result: String(e?.message || e).slice(0, 300) });
-  }).finally(() => running.delete(sub.id));
-  running.set(sub.id, p);
+  launch(sub.id);
   return getSubmission(sub.id);
+}
+
+/** Run a submission in the background (one at a time per id). */
+function launch(id, opts) {
+  if (running.has(id)) return;
+  const p = runSubmission(id, opts).catch((e) => {
+    setSubmission(id, { status: 'failed', error: String(e?.message || e).slice(0, 500) });
+    logSubmission(id, { stage: 'error', result: String(e?.message || e).slice(0, 300) });
+  }).finally(() => running.delete(id));
+  running.set(id, p);
+}
+
+export const MAX_RESUMES = 3;
+
+/**
+ * On boot: runs a restart (a deploy) cut off carry on instead of failing. What
+ * they finished is saved (proposal, price, final text, registrations), so they
+ * pick up from there in a fresh browser; the old browser is released. A run
+ * resumed MAX_RESUMES times fails, so a run that crashes the app cannot loop.
+ */
+export function resumeInterruptedSubmissions({ start = launch } = {}) {
+  const out = { resumed: [], failed: [] };
+  for (const b of listSubmissions({ limit: 200 }).filter((x) => ACTIVE.includes(x.status))) {
+    const full = getSubmission(b.id);
+    const resumes = (full.log || []).filter((e) => e.stage === 'resumed').length;
+    if (full.rental_id) stopBrowser(full.rental_id).catch(() => {});
+    if (resumes >= MAX_RESUMES) {
+      setSubmission(b.id, { status: 'failed', error: `interrupted by restarts ${resumes + 1} times; click Submit again` });
+      out.failed.push(b.id);
+      continue;
+    }
+    logSubmission(b.id, { stage: 'resumed', result: `the app restarted (a deploy); resuming from ${full.status} (${resumes + 1} of ${MAX_RESUMES})` });
+    setSubmission(b.id, { status: 'queued', rental_id: null, watch_url: null, takeover_url: null, human_reason: null });
+    start(b.id);
+    out.resumed.push(b.id);
+  }
+  return out;
 }
 
 export const isRunning = (id) => running.has(id);
@@ -265,7 +301,7 @@ async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEO
     price = await priceProposal(sol, proposal, { ai });
     setSubmission(id, { price });
   }
-  log('price', `${money(price.total)} (${price.set_by})`);
+  log('price', `${money(price.total, price.currency)} (${price.set_by})`);
 
   // 3. The text and PDF that go out.
   const { profile, secrets: companySecrets, raw: company } = companyProfile();
@@ -333,7 +369,7 @@ async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEO
     const r = await runAgent({
       page, ai, startUrl, profile, files,
       secrets: { ...companySecrets, ...portalSecrets(portal?.key || '*') },
-      goal: `Submit ${profile.legal_name}'s bid for "${sol.title}" (solicitation ${sol.number || 'n/a'}, ${sol.agency || 'the buyer'}, due ${sol.due_at || 'n/a'}). ${sol.url ? '' : 'You start on web search results: find the buyer\'s OFFICIAL page for this exact solicitation (the city/agency website or its bid portal such as PlanetBids, OpenGov, Bonfire, BidNet, DemandStar), never a third-party aggregator. '}Follow the buyer's submission instructions on the solicitation page. If the buyer uses a portal (PlanetBids, OpenGov, Bonfire, BidNet, Periscope, the county/state portal), sign in or register there (username {{portal.username}}, password {{portal.password}}, new accounts {{portal.new_password}}) and submit electronically: upload proposal_pdf as the proposal/technical response, enter the total price ${price.total} (USD) wherever a bid amount is asked, acknowledge addenda, and accept the standard terms and certifications. Answer questionnaire items from the profile only. If submission is ONLY by email, mail or hand delivery, stop with fail and say how it must be sent and to whom. Documents: ${docs.join(' ') || 'none'}. Finish with done and the confirmation or tracking number.`,
+      goal: `Submit ${profile.legal_name}'s bid for "${sol.title}" (solicitation ${sol.number || 'n/a'}, ${sol.agency || 'the buyer'}, due ${sol.due_at || 'n/a'}). ${sol.url ? '' : 'You start on web search results: find the buyer\'s OFFICIAL page for this exact solicitation (the city/agency website or its bid portal such as PlanetBids, OpenGov, Bonfire, BidNet, DemandStar), never a third-party aggregator. '}Follow the buyer's submission instructions on the solicitation page. If the buyer uses a portal (PlanetBids, OpenGov, Bonfire, BidNet, Periscope, the county/state portal), sign in or register there (username {{portal.username}}, password {{portal.password}}, new accounts {{portal.new_password}}) and submit electronically: upload proposal_pdf as the proposal/technical response, enter the total price ${price.total} (${price.currency || 'USD'}) wherever a bid amount is asked, acknowledge addenda, and accept the standard terms and certifications. Answer questionnaire items from the profile only. If submission is ONLY by email, mail or hand delivery, stop with fail and say how it must be sent and to whom. Documents: ${docs.join(' ') || 'none'}. Finish with done and the confirmation or tracking number.`,
       hooks,
     });
     setSubmission(id, { shot: r.shot || null });
@@ -346,7 +382,7 @@ async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEO
           solicitation_id: sol.id,
           proposal_id: proposal.id,
           title: `Send by email (portal not used): ${sol.title}`,
-          body: `The agent found that this bid is not submitted through a portal:\n\n${r.reason}\n\nThe final proposal (priced ${money(price.total)}) is below and as a PDF on the submission page (/submissions/${id}). Send it as instructed, then mark done with the time sent.`,
+          body: `The agent found that this bid is not submitted through a portal:\n\n${r.reason}\n\nThe final proposal (priced ${money(price.total, price.currency)}) is below and as a PDF on the submission page (/submissions/${id}). Send it as instructed, then mark done with the time sent.`,
           open_url: sol.url,
           copy_text: md,
           priority: 99,
@@ -362,7 +398,7 @@ async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEO
     log('submitted', `confirmation ${r.confirmation || 'n/a'}: ${r.note || ''}`.slice(0, 300));
     for (const kind of ['submit_proposal', 'set_price', 'sign_or_certify']) {
       const card = listInterventions({ status: 'open', kind }).find((i) => i.solicitation_id === sol.id);
-      if (card) resolveIntervention(card.id, { status: 'done', note: `Submitted by agents on the operator's click. Confirmation ${r.confirmation || 'n/a'}, price ${money(price.total)}.`, by: sub.authorized_by });
+      if (card) resolveIntervention(card.id, { status: 'done', note: `Submitted by agents on the operator's click. Confirmation ${r.confirmation || 'n/a'}, price ${money(price.total, price.currency)}.`, by: sub.authorized_by });
     }
     return getSubmission(id);
   } finally {

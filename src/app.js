@@ -14,7 +14,7 @@ import { NICHE_LIBRARY, withOrg } from './niche.js';
 import { COMPANY_FIELDS, companyFromOpenProfile, createOrg, defaultOrg, deleteOrg, getOrg, listOrgs, missingForBids, orgToOpenProfile, publicOrg, renameOrg, saveCompany, setDefaultOrg } from './orgs.js';
 import { http } from './http.js';
 import { markdownToPdf } from './pdf.js';
-import { cancelSubmission, resumeSubmission, startSubmission, cleanForBuyer } from './submit.js';
+import { cancelSubmission, resumeInterruptedSubmissions, resumeSubmission, startSubmission, cleanForBuyer } from './submit.js';
 import { getDaemon, ingestDigest, ingestSource, workTick } from './pipeline.js';
 import { publicSolicitation, startDraft } from './service.js';
 import { listSources } from './sources/index.js';
@@ -26,9 +26,14 @@ import { HUMAN_ONLY, NEEDS_AUTHORIZATION } from './safety.js';
 import { VERSION } from './version.js';
 
 openDb();
-if (process.env.DB_PATH !== ':memory:') {
-  const n = failInterruptedSubmissions();
-  if (n) console.error(`${n} submission(s) were interrupted by a restart and marked failed`);
+if (process.env.DB_PATH !== ':memory:' && process.env.SUBMIT_RESUME !== '0') {
+  // A deploy restarts the app: runs it cut off resume a few seconds after boot (failInterruptedSubmissions was 0.3.x).
+  setTimeout(() => {
+    try {
+      const r = resumeInterruptedSubmissions();
+      if (r.resumed.length || r.failed.length) console.error(`submissions after restart: resumed ${r.resumed.length}, failed ${r.failed.length}`);
+    } catch (e) { console.error('resume failed', e?.message || e); }
+  }, Number(process.env.SUBMIT_RESUME_DELAY_MS || 8000)).unref();
 }
 export const app = new Hono();
 

@@ -44,6 +44,16 @@ export function vendorPortals(sol) {
   if (sol.source === 'lacounty') {
     return [{ key: 'lacounty', name: 'LA County vendor registration (WebVen)', url: 'https://camisvr.co.la.ca.us/WebVen/', steps: ['Open WebVen and register Profullstack, Inc. as a vendor.', 'Add the commodity codes for software, IT services and computer maintenance.', 'Record the vendor number here when done.'] }];
   }
+  // Abroad (level 'national'; region is the country code, so 'CA' here is Canada, not California).
+  if (sol.level === 'national' && sol.region === 'GB') {
+    return [{ key: 'uk.cdp', name: 'UK Central Digital Platform supplier registration (Find a Tender)', url: 'https://www.find-tender.service.gov.uk/', steps: ['Create a supplier account on Find a Tender (GOV.UK One Login).', 'Register Profullstack, Inc. on the Central Digital Platform as a non-UK supplier (US, a WTO GPA treaty state) and share the supplier information with buyers.', 'Record the organisation identifier here when done. Each buyer then runs its own e-tendering portal (Delta, Atamis, Jaggaer, In-Tend...): register there from the notice.'] }];
+  }
+  if (sol.level === 'national' && sol.region === 'CA') {
+    return [{ key: 'ca.canadabuys', name: 'CanadaBuys supplier registration (SAP Business Network)', url: 'https://canadabuys.canada.ca/en/how-procurement-works/register-supplier', steps: ['Register on CanadaBuys and the SAP Business Network as a foreign (US) supplier.', 'Optional: Procurement Business Number (PBN) for Canadian federal buyers.', 'Tenders that need security clearance (Contract Security Program) are not open to us without a Canadian sponsor.', 'Record the supplier number here when done.'] }];
+  }
+  if (sol.level === 'national' && sol.region === 'IE') {
+    return [{ key: 'ie.etenders', name: 'Ireland eTenders supplier registration', url: 'https://www.etenders.gov.ie/', steps: ['Register Profullstack, Inc. on etenders.gov.ie (free).', 'Responses are uploaded there before the deadline; ESPD (European Single Procurement Document) self-declaration is usually required.', 'Record the eTenders supplier ID here when done.'] }];
+  }
   if (sol.level === 'state' && sol.region === 'CA') {
     return [{ key: 'caleprocure', name: 'Cal eProcure supplier registration (Supplier ID)', url: 'https://caleprocure.ca.gov/pages/index.aspx', steps: ['Open Cal eProcure and register as a supplier.', 'Optional: apply for Small Business (SB/DVBE) certification; it scores bid preference.', 'Record the Supplier ID here when done.'] }];
   }
