@@ -35,6 +35,11 @@ export const COMPANY_FIELDS = [
   { key: 'state_vendor_ids', label: 'State / local vendor IDs', group: 'Registrations', placeholder: 'Cal eProcure 123456, LA County WebVen 987654' },
   { key: 'certifications', label: 'Certifications', group: 'Registrations', placeholder: 'SB, WOSB, SDVOSB, 8(a), HUBZone, DVBE, MBE' },
   { key: 'small_business', label: 'Small business', group: 'Registrations', type: 'bool' },
+  { key: 'gross_revenue', label: 'Annual gross revenue', group: 'Tax and ownership', placeholder: '100,001-500,000 or an amount' },
+  { key: 'independently_owned', label: 'Independently owned and operated', group: 'Tax and ownership', placeholder: 'Yes / No' },
+  { key: 'requires_1099', label: '1099 required', group: 'Tax and ownership', placeholder: 'Yes / No (corporations: No)' },
+  { key: 'sales_tax_permit', label: "State sales tax / seller's permit number", group: 'Tax and ownership', placeholder: 'number, or "none"' },
+  { key: 'facts', label: 'Other answers for forms (one per line; answers you give the agents are added here)', group: 'Tax and ownership', type: 'text' },
   { key: 'street', label: 'Street address', group: 'Address', sensitive: true },
   { key: 'city', label: 'City', group: 'Address' },
   { key: 'state', label: 'State', group: 'Address', placeholder: 'CA' },
@@ -67,13 +72,14 @@ export function normalizeCompany(input = {}, { strict = true } = {}) {
     const k = ALIASES[k0] || k0;
     if (!KEYS.has(k)) continue;
     if (k === 'small_business') { if (v0 !== '' && v0 != null) out[k] = v0 === true || /^(true|yes|on|1)$/i.test(String(v0)); continue; }
-    let v = String(v0 ?? '').trim().slice(0, k === 'boilerplate' ? 1500 : 200);
+    let v = String(v0 ?? '').trim().slice(0, k === 'boilerplate' ? 1500 : k === 'facts' ? 3000 : 200);
     if (!v) continue;
     const fail = (why) => { if (strict) throw bad(`${COMPANY_FIELDS.find((f) => f.key === k).label}: ${why}`); v = ''; };
     if (k === 'ein') { const d = v.replace(/\D/g, ''); if (d.length !== 9) fail('an EIN has 9 digits (12-3456789)'); else v = `${d.slice(0, 2)}-${d.slice(2)}`; }
     else if (k === 'uei') { v = v.toUpperCase().replace(/[\s-]/g, ''); if (!/^[A-Z0-9]{12}$/.test(v)) fail('a UEI is 12 letters and digits'); }
     else if (k === 'cage') { v = v.toUpperCase().replace(/\s/g, ''); if (!/^[A-Z0-9]{5}$/.test(v)) fail('a CAGE code is 5 letters and digits'); }
     else if (k === 'duns') { v = v.replace(/\D/g, ''); if (v.length !== 9) fail('a DUNS number has 9 digits'); }
+    else if (k === 'independently_owned' || k === 'requires_1099') { v = /^(y|yes|true|1|on)$/i.test(v) ? 'Yes' : /^(n|no|false|0|off)$/i.test(v) ? 'No' : fail('answer Yes or No') || v; }
     else if (k === 'state' || k === 'state_of_incorporation') { if (/^[a-z]{2}$/i.test(v)) v = v.toUpperCase(); }
     else if (k === 'contact_email') { if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) fail('not an email address'); }
     else if (k === 'website') v = v.replace(/^https?:\/\//i, '').replace(/\/$/, '');
@@ -175,6 +181,24 @@ export function saveCompany(id, patch) {
   }
   const name = saved.legal_name && !cur.isDefault ? saved.legal_name : cur.name;
   return write({ ...cur, name, saved_company: saved });
+}
+
+/**
+ * Remember an answer a person gave the agents (a fact a form asked for that the
+ * profile did not have), so no later run asks again. Kept in the org's `facts`.
+ */
+export function rememberAnswer(id, question, answer) {
+  const cur = getOrg(id);
+  const a = String(answer || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  const q = String(question || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+  if (!cur || !a || /^(done|ok|okay|continue|yes|no)[.!]?$/i.test(a)) return null;
+  const lines = String(cur.company?.facts || '').split('\n').filter(Boolean);
+  const line = `${new Date().toISOString().slice(0, 10)} asked: ${q} -> answered: ${a}`;
+  if (lines.some((l) => l.endsWith(`-> answered: ${a}`) && l.includes(q.slice(0, 60)))) return null;
+  // Newest kept when the field is full.
+  let all = [...lines, line];
+  while (all.join('\n').length > 3000 && all.length > 1) all = all.slice(1);
+  return saveCompany(cur.id, { facts: all.join('\n') });
 }
 
 /**
