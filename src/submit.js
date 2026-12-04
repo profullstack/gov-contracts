@@ -17,6 +17,7 @@ import { browserConfigured, connect, rentBrowser, screenshot, stopBrowser } from
 import { PROFILE } from './fit.js';
 import { currencyFor, formatMoney, fxRate } from './sources/intl.js';
 import { currentOrg, withOrg } from './niche.js';
+import { rememberAnswer } from './orgs.js';
 import { markdownToPdf } from './pdf.js';
 import { mailerConfigured, sendBidEmail } from './mailer.js';
 import { brand } from './brand.js';
@@ -306,6 +307,7 @@ async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEO
 
   // 3. The text and PDF that go out.
   const { profile, secrets: companySecrets, raw: company } = companyProfile();
+  const orgId = currentOrg().id;
   // The document carries the real contact block (minus tax and bank numbers); prompts get `profile`.
   const md = finalMarkdown(sol, proposal, price, Object.fromEntries(Object.entries(company).filter(([k]) => !['ein', 'tin', 'ssn', 'dob', 'bank_routing', 'bank_account', 'bank_name'].includes(k))));
   setSubmission(id, { final_markdown: md });
@@ -336,7 +338,12 @@ async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEO
     snap();
     const hooks = {
       onStep: (s) => { log(getSubmission(id).status, s.result, { action: s.action, i: s.i, url: s.url, thought: s.thought, model: s.model }); snap(); },
-      onHuman: (reason, url) => waitForHuman(id, reason, url),
+      onHuman: async (reason, url) => {
+        const said = await waitForHuman(id, reason, url);
+        // An answer given once is kept on the org, so the next run does not ask again.
+        if (!/^The agent (has taken|is going in circles)/.test(reason)) { try { if (rememberAnswer(orgId, reason, said)) log('profile', 'saved that answer to the organization profile'); } catch (e) { console.error('remember answer', String(e?.message || e).slice(0, 200)); } }
+        return said;
+      },
     };
 
     // 5. Vendor registration where we are not registered yet.

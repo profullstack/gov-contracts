@@ -194,3 +194,22 @@ test('MCP lists the org tools', async () => {
   const names = (await r.json()).result.tools.map((t) => t.name);
   for (const t of ['list_orgs', 'save_org', 'delete_org']) assert.ok(names.includes(t), t);
 });
+
+test('tax and ownership answers live on the org; an answer given to the agents is remembered once', () => {
+  const c = O.normalizeCompany({ gross_revenue: '100,001-500,000', independently_owned: 'yes', requires_1099: 'N', sales_tax_permit: 'none' });
+  assert.deepEqual(c, { gross_revenue: '100,001-500,000', independently_owned: 'Yes', requires_1099: 'No', sales_tax_permit: 'none' });
+  assert.throws(() => O.normalizeCompany({ requires_1099: 'maybe' }), /1099 required: answer Yes or No/);
+  const id = N.DEFAULT_ORG_ID;
+  O.saveCompany(id, { independently_owned: 'Yes', requires_1099: 'no' });
+  assert.equal(O.rememberAnswer(id, 'CAPTCHA', 'done'), null); // not a fact
+  assert.ok(O.rememberAnswer(id, 'Step 2 requires the CA Sales Tax Permit number', 'we have none, enter 0'));
+  assert.equal(O.rememberAnswer(id, 'Step 2 requires the CA Sales Tax Permit number', 'we have none, enter 0'), null); // not twice
+  N.withOrg(id, () => {
+    const { profile } = companyProfile();
+    assert.equal(profile.independently_owned, 'Yes');
+    assert.equal(profile.requires_1099, 'No');
+    assert.match(profile.facts, /CA Sales Tax Permit number -> answered: we have none, enter 0/);
+    assert.equal(profile.facts.split('\n').length, 1);
+  });
+  O.saveCompany(id, { facts: '', independently_owned: '', requires_1099: '' });
+});
