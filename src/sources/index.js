@@ -8,6 +8,9 @@ import { http } from '../http.js';
 import * as digest from './digest.js';
 import * as lacounty from './lacounty.js';
 import * as sam from './sam.js';
+import * as uk from './uk.js';
+import * as canadabuys from './canadabuys.js';
+import * as ted from './ted.js';
 
 export const REGISTRY_URL = process.env.CONTRACTS_REGISTRY_URL || 'https://mcp.profullstack.com/contracts';
 
@@ -16,7 +19,14 @@ export const ADAPTERS = {
   sam: { provider: sam.ID, level: 'federal', name: 'SAM.gov contract opportunities', every: '6h', ingest: sam.ingest, readDocs: sam.readDocs, scheduled: true },
   lacounty: { provider: lacounty.ID, level: 'county', name: 'County of Los Angeles open solicitations (LACoBids)', every: '6h', ingest: lacounty.ingest, readDocs: lacounty.readDocs, scheduled: true, officialUrl: lacounty.LIST_URL },
   digest: { provider: digest.ID, level: 'any', name: 'Forwarded bid digests (email)', ingest: null, readDocs: digest.readDocs, scheduled: false },
+  // English-speaking governments abroad (free, keyless feeds); each notice says whether a US supplier may bid (sources/intl.js).
+  ukcf: { provider: uk.CF_ID, level: 'national', country: 'GB', name: 'UK Contracts Finder (England, all values)', every: '6h', ingest: uk.ingestContractsFinder, readDocs: uk.readDocs, scheduled: true, officialUrl: 'https://www.contractsfinder.service.gov.uk/' },
+  ukfts: { provider: uk.FTS_ID, level: 'national', country: 'GB', name: 'UK Find a Tender (UK-wide, above threshold)', every: '6h', ingest: uk.ingestFindATender, readDocs: uk.readDocs, scheduled: true, officialUrl: 'https://www.find-tender.service.gov.uk/' },
+  canadabuys: { provider: canadabuys.ID, level: 'national', country: 'CA', name: 'CanadaBuys open tender notices (Government of Canada)', every: '12h', ingest: canadabuys.ingest, readDocs: canadabuys.readDocs, scheduled: true, officialUrl: canadabuys.LIST_URL },
+  ted: { provider: ted.ID, level: 'national', country: 'IE', name: 'Ireland contract notices (EU TED)', every: '12h', ingest: ted.ingest, readDocs: ted.readDocs, scheduled: true, officialUrl: 'https://ted.europa.eu/' },
 };
+// Not read (yet): Australia (AusTender blocks automated reads of open ATMs; its open API covers awards only),
+// New Zealand (GETS publishes no feed). Their bids can still arrive through forwarded digests.
 
 export const adapterFor = (source) => ADAPTERS[source] || null;
 
@@ -56,4 +66,4 @@ export async function listSources(opts) {
   return rows;
 }
 
-export { digest, lacounty, sam };
+export { digest, lacounty, sam, uk, canadabuys, ted };

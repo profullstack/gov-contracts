@@ -434,7 +434,7 @@ export async function submissionPage({ b, s, account }) {
     $('sub-live').className = live ? 'on' : '';
     $('sub-title').textContent = st.label + (st.confirmation ? ': ' + st.confirmation : '');
     document.title = st.label + ' · ' + ${json(s.title)};
-    $('sub-price').innerHTML = st.price ? '$' + esc(Number(st.price.total).toLocaleString('en-US')) + ' <span class="note">(' + esc(st.price.set_by) + ')</span>' : '<span class="note">pricing...</span>';
+    $('sub-price').innerHTML = st.price ? ((st.price.currency && st.price.currency !== 'USD') ? esc(st.price.currency) + ' ' : '$') + esc(Number(st.price.total).toLocaleString('en-US')) + ' <span class="note">(' + esc(st.price.set_by) + ')</span>' : '<span class="note">pricing...</span>';
     $('sub-browser-row').hidden = !(st.watch_url && live);
     if (st.watch_url) { $('sub-watch').href = st.watch_url; $('sub-take').href = st.takeover_url; $('sub-human-open').href = st.takeover_url; }
     $('sub-error-row').hidden = !st.error; $('sub-error').textContent = st.error || '';

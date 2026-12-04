@@ -222,7 +222,7 @@ Rules: never invent facts about the company; use only the profile. Never pay mon
  * Run the loop until done/fail or the step budget runs out.
  * hooks.onStep(step) logs; hooks.onHuman(reason) resolves when a person has acted.
  */
-export async function runAgent({ page, ai, goal, startUrl, profile, secrets = {}, files = {}, maxSteps = 70, modelRetries = 8, hooks = {} }) {
+export async function runAgent({ page, ai, goal, startUrl, profile, secrets = {}, files = {}, maxSteps = Number(process.env.AGENT_MAX_STEPS || 120), modelRetries = 8, hooks = {} }) {
   const secretVals = Object.values(secrets).filter((v) => v && String(v).length >= 4).map(String);
   const redact = (s) => secretVals.reduce((acc, v) => acc.split(v).join('***'), s);
   const history = [];
