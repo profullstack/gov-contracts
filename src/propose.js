@@ -42,7 +42,7 @@ export function vendorPortals(sol) {
     return [{ key: 'sam.gov', name: 'SAM.gov entity registration (UEI)', url: 'https://sam.gov/entity-registration', steps: ['Sign in to SAM.gov with Login.gov.', 'Register the entity (Profullstack, Inc.) to get a Unique Entity ID; choose "all awards".', 'Add NAICS 541511, 541512, 541519, 518210 and the small-business representations.', 'Registration is free; it takes 7-10 business days to activate. Record the UEI and CAGE code here when done.'] }];
   }
   if (sol.source === 'lacounty') {
-    return [{ key: 'lacounty', name: 'LA County vendor registration (WebVen)', url: 'https://camisvr.co.la.ca.us/WebVen/', steps: ['Open WebVen and register Profullstack, Inc. as a vendor.', 'Add the commodity codes for software, IT services and computer maintenance.', 'Record the vendor number here when done.'] }];
+    return [{ key: 'lacounty', name: 'LA County vendor registration (WebVen)', url: 'https://camisvr.co.la.ca.us/WebVen/', steps: ['Open WebVen and register Profullstack, Inc. as a vendor.', 'Commodity codes: search ONE word at a time in capitals (SOFTWARE, then COMPUTER, then DATA PROCESSING) and select up to four codes that fit software or IT services. Two software codes are enough: if a search finds nothing, do not retry it, save and go to the next step. Codes can be changed after registration.', 'Complete every numbered step (business info, address and contact, W-9 or tax form, commodities, user account) and submit.', 'Record the vendor number here when done.'] }];
   }
   // Abroad (level 'national'; region is the country code, so 'CA' here is Canada, not California).
   if (sol.level === 'national' && sol.region === 'GB') {

@@ -203,3 +203,64 @@ test('agent email action: only an address it actually read is accepted', async (
   const r2 = await runAgent({ page: page2, ai: ai2, goal: 'g', profile: {}, maxSteps: 3 });
   assert.deepEqual({ to: r2.email.to, subject: r2.email.subject }, { to: 'purchasing@city.gov', subject: 'RFP - Permit' });
 });
+
+/* ---- 0.6.1: soft step budget, notes, loop detection, batch fill ---- */
+
+const scripted = (script, prompts = []) => ({ generateObject: async ({ user }) => { prompts.push(user); return { object: script.length > 1 ? script.shift() : script[0], provider: 'test', model: 'm' }; } });
+
+test('agent: a spent step budget pauses for a person with the browser open, then carries on', async () => {
+  const page = fakePage();
+  const prompts = [];
+  const script = [...Array.from({ length: 4 }, () => ({ action: 'type', i: 0, text: 'COMPUTER MAINTENANCE', memo: 'Steps 1-3 done. Step 4 commodities: 2 codes picked.' })), { action: 'done', confirmation: 'V-77' }];
+  const asked = [];
+  const r = await runAgent({ page, ai: scripted(script, prompts), goal: 'g', profile: {}, maxSteps: 4, hardSteps: 4, hooks: { onHuman: async (reason) => { asked.push(reason); return 'I picked the codes, go to step 5'; } } });
+  assert.equal(r.ok, true);
+  assert.equal(r.confirmation, 'V-77');
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /taken 4 steps and is not finished/);
+  assert.match(asked[0], /Step 4 commodities/); // its notes tell the person where it is
+  assert.match(asked[0], /browser is still open/);
+  assert.match(prompts.at(-1), /WHAT A PERSON TOLD YOU[^\n]*go to step 5/);
+  assert.match(prompts.at(-1), /YOUR NOTES[^\n]*Steps 1-3 done/);
+  for (const p of prompts) assert.ok(!/Step \d+ of \d+/.test(p), 'the model is shown a step limit to give up on');
+});
+
+test('agent: with nobody to ask, a spent budget fails with its notes; progress extends it first', async () => {
+  let n = 0;
+  const ai = { generateObject: async () => ({ object: { action: 'type', i: 0, text: `value ${n++}`, memo: `typed ${n}` }, provider: 'test', model: 'm' }) };
+  const steps = [];
+  const r = await runAgent({ page: fakePage(), ai, goal: 'g', profile: {}, maxSteps: 4, hardSteps: 30, hooks: { onStep: (s) => steps.push(s.action) } });
+  assert.equal(r.ok, false);
+  assert.equal(r.steps, 30); // extended from 4 while nothing repeated, up to the ceiling
+  assert.ok(steps.includes('extend'));
+  assert.match(r.reason, /ran out of steps \(30\).*typed 30/);
+});
+
+test('agent: going in circles warns the model, then pauses for a person long before the budget', async () => {
+  const prompts = [];
+  let calls = 0;
+  const ai = { generateObject: async ({ user }) => { prompts.push(user); calls++; return { object: calls > 40 ? { action: 'done', confirmation: 'X' } : { action: 'type', i: 0, text: calls % 2 ? 'IT SERVICES' : 'Computer Maintenance' }, provider: 'test', model: 'm' }; } };
+  const asked = [];
+  const r = await runAgent({ page: fakePage(), ai, goal: 'g', profile: {}, maxSteps: 120, hooks: { onHuman: async (reason) => { asked.push(reason); calls = 40; return 'skip the codes'; } } });
+  assert.equal(r.ok, true);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /going in circles \(it did "type "(it services|computer maintenance)"" \d+ times\)/);
+  assert.ok(r.steps < 30, `paused only after ${r.steps} steps`);
+  assert.ok(prompts.some((p) => /LOOP WARNING: you have now done type "it services" 3 times/.test(p)));
+  assert.ok(prompts.some((p) => /ALREADY DONE MORE THAN ONCE ON THIS PAGE[^\n]*type "computer maintenance" x2/.test(p)));
+});
+
+test('agent: a placeholder with no value on file is never typed; fill does several fields in one turn', async () => {
+  const page = fakePage();
+  const prompts = [];
+  const script = [
+    { action: 'type', i: 0, text: '{{company.ein}}' },
+    { action: 'fill', fields: [{ i: 0, text: '{{portal.username}}' }, { i: 1, text: '{{portal.password}}' }] },
+    { action: 'done', confirmation: 'ok' },
+  ];
+  const r = await runAgent({ page, ai: scripted(script, prompts), goal: 'g', profile: {}, secrets: { 'portal.username': 'acme-user', 'portal.password': 'Sup3rSecret!' }, maxSteps: 10 });
+  assert.equal(r.ok, true);
+  assert.deepEqual(page.typed, ['acme-user', 'Sup3rSecret!']); // no literal {{company.ein}}
+  assert.match(prompts[1], /no value on file for \{\{company\.ein\}\}; ask a person/);
+  assert.match(prompts[2], /fill \[0, 1\] -> filled \[0\], \[1\]/);
+});

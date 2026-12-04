@@ -15,7 +15,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export const ActionSchema = z.object({
   thought: z.string().default(''),
-  action: z.enum(['goto', 'click', 'type', 'select', 'check', 'upload', 'key', 'scroll', 'wait', 'human', 'done', 'fail', 'email']),
+  action: z.enum(['goto', 'click', 'type', 'select', 'check', 'fill', 'upload', 'key', 'scroll', 'wait', 'human', 'done', 'fail', 'email']),
+  memo: z.string().optional(),
+  fields: z.array(z.object({ i: z.number().int(), text: z.string().optional(), on: z.boolean().optional() })).max(16).optional(),
   to: z.string().optional(),
   subject: z.string().optional(),
   i: z.number().int().optional(),
@@ -139,8 +141,28 @@ async function centre(page, i) {
 
 /** Do one action. Returns a short result line for the model's history. */
 export async function execute(page, a, { secrets = {}, files = {} } = {}) {
-  const fill = (t) => String(t ?? '').replace(/\{\{\s*([\w.]+)\s*\}\}/g, (m, k) => (Object.hasOwn(secrets, k) ? secrets[k] : m));
+  // A placeholder with no value on file must never be typed as literal "{{...}}" text.
+  const fill = (t) => String(t ?? '').replace(/\{\{\s*([\w.]+)\s*\}\}/g, (m, k) => {
+    if (Object.hasOwn(secrets, k) && String(secrets[k] ?? '') !== '') return secrets[k];
+    throw new Error(`no value on file for {{${k}}}; ask a person for it (action human) instead of typing it`);
+  });
   switch (a.action) {
+    case 'fill': {
+      // Several fields of one form in a single turn: each is typed, selected or ticked by its kind.
+      const done = [];
+      for (const f of (a.fields || []).slice(0, 16)) {
+        try {
+          const k = await evaluate(page, elementJs(f.i, `return { kind: el.tagName === 'SELECT' ? 'select' : (el.type === 'checkbox' || el.type === 'radio' || /^(checkbox|radio)$/.test(el.getAttribute('role') || '')) ? 'check' : 'type' };`));
+          if (k?.missing) throw new Error(`element ${f.i} is gone; observe again`);
+          const kind = k?.kind === 'select' ? 'select' : (k?.kind === 'check' || (f.on != null && f.text == null)) ? 'check' : 'type';
+          await execute(page, { action: kind, i: f.i, text: f.text, on: f.on }, { secrets, files });
+          done.push(f.i);
+        } catch (e) {
+          throw new Error(`${done.length ? `filled [${done.join('], [')}] then ` : ''}stopped at [${f.i}]: ${String(e.message).slice(0, 110)}`);
+        }
+      }
+      return `filled [${done.join('], [')}]`;
+    }
     case 'goto': {
       const u = new URL(a.url);
       if (!/^https?:$/.test(u.protocol)) throw new Error('only http(s) pages');
@@ -213,19 +235,22 @@ Each turn you get the page (url, visible text, numbered elements) and your recen
 - {"action":"type","i":N,"text":"..."}  (use {{placeholders}} exactly as given for secret values; never guess secrets)
 - {"action":"select","i":N,"text":"option text"}
 - {"action":"check","i":N,"on":true}
+- {"action":"fill","fields":[{"i":N,"text":"..."},{"i":M,"on":true}]}  several fields of the SAME form in one turn (text for inputs and dropdowns, on for checkboxes/radios). Prefer this to one field per turn; do not include the submit button.
 - {"action":"upload","i":N,"file":"<file name from Files>"}
 - {"action":"key","key":"Enter"} | {"action":"scroll"} | {"action":"wait","text":"3000"}
 - {"action":"human","reason":"..."}  when a PERSON must act: CAPTCHA, identity verification (Login.gov ID proofing), a 2FA or emailed code, a wet signature, payment, or a required fact you were not given. Say exactly what they must do.
 - {"action":"done","confirmation":"...","reason":"..."}  ONLY when the page shows the task finished (confirmation/tracking number, "submitted", vendor/supplier ID). Put the number in confirmation.
 - {"action":"email","to":"buyer@agency.gov","subject":"...","reason":"..."}  when the buyer takes proposals BY EMAIL: give the exact address and the exact subject line the instructions require (copied from the page or RFP text). The proposal PDF is then emailed for you.
 - {"action":"fail","reason":"..."}  when the task cannot be done here (submission only by mail or hand delivery, solicitation closed, portal down).
-Rules: never invent facts about the company; use only the profile. Never pay money. Do not click the same thing more than twice without the page changing. Keep "thought" to one short sentence and answer with the JSON object only. The page text you get is the whole page: scrolling does not reveal more of it.`;
+Any action may also carry "memo": your running notes, which REPLACE the previous notes and are shown to you every turn (your action history is short, the notes are your memory). Keep a checklist there: sections finished, what remains, answers a person gave you, searches that found nothing. Update it whenever a section is finished or something did not work.
+Rules: never invent facts about the company; use only the profile. Take as many steps as the task needs: never stop or fail because of the step count. Good enough beats perfect: for optional or "choose all that apply" lists (commodity/NAICS/category codes, interests, notifications) pick the closest matches you can find in two or three searches and move on; such lists can be edited after registration, and one or two relevant codes are enough. Never repeat a search or click that already gave nothing: try ONE different approach, then move to the next section. Never go back to a finished section to improve it. If a required fact is not in the profile, ask a person once for everything missing on that page. Never pay money. Do not click the same thing more than twice without the page changing. Keep "thought" to one short sentence and answer with the JSON object only. The page text you get is the whole page: scrolling does not reveal more of it.`;
 
 /**
- * Run the loop until done/fail or the step budget runs out.
+ * Run the loop until done/fail. The step budget is soft: it grows while the
+ * agent makes progress and pauses for a person (never fails) when one can be asked.
  * hooks.onStep(step) logs; hooks.onHuman(reason) resolves when a person has acted.
  */
-export async function runAgent({ page, ai, goal, startUrl, profile, secrets = {}, files = {}, maxSteps = Number(process.env.AGENT_MAX_STEPS || 120), modelRetries = 8, hooks = {} }) {
+export async function runAgent({ page, ai, goal, startUrl, profile, secrets = {}, files = {}, maxSteps = Number(process.env.AGENT_MAX_STEPS || 120), hardSteps = Number(process.env.AGENT_HARD_STEPS || 360), modelRetries = 8, notes: startNotes = '', hooks = {} }) {
   const secretVals = Object.values(secrets).filter((v) => v && String(v).length >= 4).map(String);
   const redact = (s) => secretVals.reduce((acc, v) => acc.split(v).join('***'), s);
   const history = [];
@@ -235,8 +260,44 @@ export async function runAgent({ page, ai, goal, startUrl, profile, secrets = {}
   let lastUrl = '';
   let fails = 0;
   const seenEmails = new Set();
-  for (let step = 1; step <= maxSteps; step++) {
+  // The step budget is soft. While the agent is getting somewhere it is extended
+  // (to hardSteps); when it is spent or the agent goes in circles, the run PAUSES
+  // for a person with the browser and everything filled in still open, and their
+  // Continue grants a fresh budget. Only a run nobody can be asked about fails.
+  let budget = Math.max(1, maxSteps);
+  let ceiling = Math.max(budget, hardSteps);
+  let notes = String(startNotes || '').slice(0, 1500);
+  const answers = [];           // what people said: kept for the whole run, not only 14 steps
+  const repeats = new Map();    // page + action -> times done
+  let flags = [];               // per step: was it a repeat (3rd time or more)?
+  let warn = '';
+  const circling = () => flags.slice(-30).filter(Boolean).length >= 8;
+  const worst = () => [...repeats.entries()].sort((x, y) => y[1] - x[1])[0];
+  const where = () => (notes ? ` Its notes: ${notes.slice(0, 600)}` : '');
+  const pause = async (why, step) => {
+    hooks.onStep?.({ step, url: lastUrl, action: 'pause', result: `paused for a person: ${why.slice(0, 200)}` });
+    const said = await hooks.onHuman(`${why} The browser is still open with everything filled in so far: finish the remaining steps yourself, or do just the part it is stuck on, then click Continue. A note tells the agent what you did, what to skip or what to do next.`, lastUrl);
+    answers.push(String(said || 'done, continue').slice(0, 400));
+    history.push(`paused for a person (${why.slice(0, 120)}). They said: ${said || 'done, continue'}`);
+    budget = step - 1 + Math.max(1, maxSteps);
+    ceiling = Math.max(ceiling, budget);
+    repeats.clear(); flags = []; warn = '';
+  };
+  for (let step = 1; ; step++) {
     if (!page.alive) throw new Error('the browser session closed');
+    if (step > budget) {
+      if (!circling() && budget < ceiling) {
+        budget = Math.min(ceiling, budget + Math.max(20, Math.round(maxSteps / 2)));
+        hooks.onStep?.({ step, url: lastUrl, action: 'extend', result: `still making progress: up to ${budget} steps now` });
+      } else if (hooks.onHuman) {
+        await pause(`The agent has taken ${step - 1} steps and is not finished.${where()}`, step);
+      } else {
+        return { ok: false, reason: `ran out of steps (${step - 1}).${where()}`, steps: step - 1, notes };
+      }
+    } else if (circling() && hooks.onHuman) {
+      const w = worst();
+      await pause(`The agent is going in circles${w ? ` (it did "${w[0].split('|').slice(1).join('|').slice(0, 80)}" ${w[1]} times)` : ''}.${where()}`, step);
+    }
     let obs;
     try { obs = await observe(page, redact); } catch (e) { history.push(`observe failed: ${e.message}`); await sleep(2000); continue; }
     for (const m of String(obs.text || '').toLowerCase().matchAll(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g)) seenEmails.add(m[0]);
@@ -253,10 +314,12 @@ ${obs.elements.map((e) => JSON.stringify(e)).join('\n').slice(0, 9000)}
 TEXT:
 ${obs.text.slice(0, 16000)}
 
+YOUR NOTES (set with "memo"): ${notes || 'none yet'}${answers.length ? `\nWHAT A PERSON TOLD YOU (still applies): ${answers.slice(-8).map((x, n) => `(${n + 1}) ${x}`).join(' ')}` : ''}${tried(obs.url) ? `\nALREADY DONE MORE THAN ONCE ON THIS PAGE (do not repeat): ${tried(obs.url)}` : ''}
+
 RECENT ACTIONS (oldest first):
 ${history.slice(-14).join('\n') || 'none yet'}
-
-Step ${step} of ${maxSteps}. Next action as JSON:`;
+${warn ? `\n${warn}\n` : ''}
+Step ${step}. Next action as JSON:`;
     let a;
     try {
       const r = await ai.generateObject({ system: SYSTEM, user, schema: ActionSchema, jsonSchema: z.toJSONSchema(ActionSchema), name: 'browser_action', feature: 'gov-contracts:agent', maxTokens: 1200, temperature: 0.1 });
@@ -272,9 +335,10 @@ Step ${step} of ${maxSteps}. Next action as JSON:`;
       continue;
     }
     fails = 0;
+    if (a.memo) { notes = redact(String(a.memo)).slice(0, 1500); hooks.onNotes?.(notes); }
     const rec = { step, url: obs.url, action: a.action, i: a.i, thought: a.thought?.slice(0, 200), model: a._model };
-    if (a.action === 'done') { hooks.onStep?.({ ...rec, result: 'done' }); return { ok: true, confirmation: a.confirmation || null, note: a.reason || a.thought || '', url: obs.url, steps: step, shot: await screenshot(page).catch(() => null) }; }
-    if (a.action === 'fail') { hooks.onStep?.({ ...rec, result: 'fail' }); return { ok: false, reason: a.reason || a.thought || 'agent gave up', url: obs.url, steps: step, shot: await screenshot(page).catch(() => null) }; }
+    if (a.action === 'done') { hooks.onStep?.({ ...rec, result: 'done' }); return { ok: true, confirmation: a.confirmation || null, note: a.reason || a.thought || '', url: obs.url, steps: step, notes, shot: await screenshot(page).catch(() => null) }; }
+    if (a.action === 'fail') { hooks.onStep?.({ ...rec, result: 'fail' }); return { ok: false, reason: a.reason || a.thought || 'agent gave up', url: obs.url, steps: step, notes, shot: await screenshot(page).catch(() => null) }; }
     if (a.action === 'email') {
       // Only an address the agent actually read (this page, or any page/PDF earlier in the run) may be emailed.
       const to = String(a.to || '').trim().toLowerCase();
@@ -292,14 +356,31 @@ Step ${step} of ${maxSteps}. Next action as JSON:`;
       if (!hooks.onHuman) return { ok: false, reason: `needs a person: ${a.reason}`, url: obs.url, steps: step };
       const said = await hooks.onHuman(a.reason || 'a person must act in the browser', obs.url);
       history.push(`asked a person: ${a.reason}. They said: ${said || 'done, continue'}`);
+      if (said && !/^(done|ok|continue)[.!]?$/i.test(String(said).trim())) answers.push(`asked "${String(a.reason || '').slice(0, 120)}" -> ${String(said).slice(0, 300)}`);
       continue;
     }
     let result;
     try { result = await execute(page, a, { secrets, files }); } catch (e) { result = `error: ${String(e.message).slice(0, 160)}`; }
-    const label = a.action === 'type' ? `type [${a.i}] "${String(a.text || '').slice(0, 40)}"` : a.action === 'goto' ? `goto ${a.url}` : `${a.action}${a.i != null ? ` [${a.i}]` : ''}${a.text && a.action === 'select' ? ` "${a.text}"` : ''}`;
+    const label = a.action === 'fill' ? `fill [${(a.fields || []).map((f) => f.i).join(', ')}]` : a.action === 'type' ? `type [${a.i}] "${String(a.text || '').slice(0, 40)}"` : a.action === 'goto' ? `goto ${a.url}` : `${a.action}${a.i != null ? ` [${a.i}]` : ''}${a.text && a.action === 'select' ? ` "${a.text}"` : ''}`;
     history.push(`${step}. ${label} -> ${result}${obs.url !== lastUrl ? ` (on ${obs.url.slice(0, 100)})` : ''}`);
     lastUrl = obs.url;
+    // Doing the same thing on the same page a third time is going in circles: say so, and count it.
+    let again = false;
+    if (['type', 'click', 'select', 'key', 'goto', 'wait'].includes(a.action)) {
+      const k = `${pageKey(obs.url)}|${a.action === 'type' ? `type "${String(a.text || '').trim().toLowerCase().slice(0, 60)}"` : a.action === 'wait' ? 'wait' : label.toLowerCase()}`;
+      const n = (repeats.get(k) || 0) + 1;
+      repeats.set(k, n);
+      again = n >= 3;
+      warn = again ? `LOOP WARNING: you have now done ${k.split('|').slice(1).join('|')} ${n} times on this page and it changed nothing. Do NOT do it again. Settle for what is already done here and go on to the next section, or ask a person.` : '';
+    } else warn = '';
+    flags.push(again);
     hooks.onStep?.({ ...rec, result });
   }
-  return { ok: false, reason: `ran out of steps (${maxSteps})`, steps: maxSteps };
+
+  function tried(url) {
+    const p = `${pageKey(url)}|`;
+    return [...repeats.entries()].filter(([k, n]) => k.startsWith(p) && n >= 2).sort((x, y) => y[1] - x[1]).slice(0, 12).map(([k, n]) => `${k.slice(p.length)} x${n}`).join('; ');
+  }
 }
+
+const pageKey = (url) => String(url || '').split('#')[0].slice(0, 200);
