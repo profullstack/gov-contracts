@@ -11,6 +11,7 @@ import * as sam from './sam.js';
 import * as uk from './uk.js';
 import * as canadabuys from './canadabuys.js';
 import * as ted from './ted.js';
+import * as austates from './austates.js';
 
 export const REGISTRY_URL = process.env.CONTRACTS_REGISTRY_URL || 'https://mcp.profullstack.com/contracts';
 
@@ -24,9 +25,10 @@ export const ADAPTERS = {
   ukfts: { provider: uk.FTS_ID, level: 'national', country: 'GB', name: 'UK Find a Tender (UK-wide, above threshold)', every: '6h', ingest: uk.ingestFindATender, readDocs: uk.readDocs, scheduled: true, officialUrl: 'https://www.find-tender.service.gov.uk/' },
   canadabuys: { provider: canadabuys.ID, level: 'national', country: 'CA', name: 'CanadaBuys open tender notices (Government of Canada)', every: '12h', ingest: canadabuys.ingest, readDocs: canadabuys.readDocs, scheduled: true, officialUrl: canadabuys.LIST_URL },
   ted: { provider: ted.ID, level: 'national', country: 'IE', name: 'Ireland contract notices (EU TED)', every: '12h', ingest: ted.ingest, readDocs: ted.readDocs, scheduled: true, officialUrl: 'https://ted.europa.eu/' },
+  auvic: { provider: austates.STATES.vic.id, level: 'national', country: 'AU', name: 'Victoria (Australia) open tenders', every: '12h', ingest: austates.ingestFor('vic'), readDocs: austates.readDocs, scheduled: true, officialUrl: 'https://www.tenders.vic.gov.au/' },
 };
-// Not read (yet): Australia (AusTender blocks automated reads of open ATMs; its open API covers awards only),
-// New Zealand (GETS publishes no feed). Their bids can still arrive through forwarded digests.
+// Not read (yet): federal Australia (AusTender 403s automated reads of open ATMs; its open API covers awards only),
+// South Australia (list needs a login), NSW/WA (403), QLD (no list we may read), New Zealand (GETS publishes no feed). Their bids can arrive through digests.
 
 export const adapterFor = (source) => ADAPTERS[source] || null;
 
@@ -66,4 +68,4 @@ export async function listSources(opts) {
   return rows;
 }
 
-export { digest, lacounty, sam, uk, canadabuys, ted };
+export { digest, lacounty, sam, uk, canadabuys, ted, austates };

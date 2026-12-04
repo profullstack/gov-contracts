@@ -1,5 +1,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+test('Victoria (AU) open-tender list page parses; verdict AUSFTA; Victorian portal', async () => {
+  const au = await import('../src/sources/austates.js');
+  const { vendorPortals: portals } = await import('../src/propose.js');
+  const { currencyFor: cur } = await import('../src/sources/intl.js');
+  const html = readFileSync(new URL('./fixtures-html/vic-open.html', import.meta.url), 'utf8');
+  const rows = au.fromListHtml(html, 'vic');
+  assert.ok(rows.length >= 1);
+  const r = rows[0];
+  assert.equal(r.title, 'Clinical Advisory Services Register');
+  assert.match(r.due_at, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(r.number && !/\s/.test(r.number), r.number);
+  assert.match(r.agency, /\(Victoria\)$/);
+  assert.match(r.url, /^https:\/\/www\.tenders\.vic\.gov\.au\/tender\/view\?id=\d+$/);
+  assert.equal(r.set_aside, 'Open to US suppliers (AUSFTA)');
+  assert.equal(au.auDate('Fri, 01 March 2030 2:00 pm'), '2030-03-01');
+  assert.equal(portals({ level: 'national', region: 'AU' })[0].key, 'au.vic');
+  assert.equal(cur(r), 'AUD');
+});
 
 process.env.DB_PATH = ':memory:';
 process.env.GOV_OFFLINE = '1';

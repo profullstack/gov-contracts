@@ -42,8 +42,13 @@ Where to look comes from Datamart's contracts registry (the Profullstack connect
 | UK Find a Tender | national (GB) | Free OCDS release packages, last 14 days every 6 h, cursor-paged (UK-wide, above threshold). |
 | CanadaBuys open tender notices | national (CA) | The Government of Canada's open-data CSV every 12 h (~900 open tenders). |
 | Ireland via TED | national (IE) | The EU's TED Search API (anonymous; a read-only POST query), Irish contract notices, last 21 days every 12 h. |
+| Victoria (Australia) open tenders | national (AU) | tenders.vic.gov.au's server-rendered open list (robots.txt allows it), every 12 h. Its firewall rejects Node fetch's extra headers, so this adapter uses node:https with `Accept: */*`. |
 
-Cal eProcure and most city portals block automated reads; their bids arrive through digests, and the queue tells a person where to look. Not read yet: Australia (AusTender blocks automated reads of open tenders; its open API covers awards only) and New Zealand (GETS has no feed).
+Cal eProcure and most city portals block automated reads; their bids arrive through digests, and the queue tells a person where to look. Not read yet: federal Australia (AusTender blocks automated reads of open tenders; its open API covers awards only), South Australia (list needs a login), NSW and WA (403), and New Zealand (GETS has no feed).
+
+### Emailed bids
+
+Some buyers take proposals only by email (Redwood City's permit/CRM RFP). The agent then answers with the exact address and subject line from the instructions; the address must appear in a page or RFP PDF it actually read, or it is refused. The proposal PDF goes out from the company mailbox (`GOV_SMTP_HOST/PORT/USER/PASS/FROM`, Forward Email) with a Bcc to the sender, and the message id is recorded as the confirmation. `src/mailer.js` is the only mail transport and `submit.js` (behind the Submit click) its only caller; `test/safety.test.js` enforces both.
 
 ### Bidding across borders
 
@@ -54,6 +59,7 @@ Every foreign notice carries a verdict for a US supplier (`src/sources/intl.js`)
 | United Kingdom | Yes. Any supplier may bid under the Procurement Act 2023; on covered (GPA, above-threshold) tenders a US supplier has the same rights as a UK one. Below-threshold contracts may be reserved for UK suppliers or SMEs (flagged when the notice says so). | Central Digital Platform (Find a Tender), then the buyer's e-tendering portal |
 | Canada | Yes when the tender lists the WTO GPA (about 40%). CFTA-only tenders may favour Canadian suppliers; security-cleared work needs a Canadian sponsor. | CanadaBuys (SAP Business Network) |
 | Ireland | Yes: above-threshold EU tenders are open to GPA parties, the US included. | etenders.gov.ie |
+| Australia (Victoria) | Yes: the Australia-US FTA and the WTO GPA cover state procurement above the thresholds; large projects add Local Jobs First. | tenders.vic.gov.au |
 
 Bids abroad are priced in the buyer's currency (our USD rate at `FX_<CUR>`, rough defaults GBP 0.79, CAD 1.38, EUR 0.92), and the agents register on that country's portal.
 

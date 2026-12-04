@@ -166,3 +166,40 @@ test('submission page streams state and steps live over SSE (operators only)', a
   const state = await (await app.request(`/submissions/${b.id}/state`, { headers: { authorization: 'Bearer op-key' } })).json();
   assert.equal(state.state.status, 'submitted');
 });
+
+test('emailed bids: the mailer sends the PDF with our copy; bad input never sends', async () => {
+  const { sendBidEmail } = await import('../src/mailer.js');
+  const sent = [];
+  const transport = { sendMail: async (m) => { sent.push(m); return { messageId: '<m1@pf>', accepted: [m.to], rejected: [] }; } };
+  const env = { GOV_SMTP_USER: 'bids@example.com', GOV_SMTP_FROM: 'Acme <bids@example.com>' };
+  const pdf = { name: 'p.pdf', mime: 'application/pdf', base64: Buffer.from('%PDF-1.4').toString('base64') };
+  const r = await sendBidEmail({ to: 'buyer@city.gov', subject: 'RFP - Permit', text: 'hi', attachments: [pdf] }, { env, transport });
+  assert.equal(r.messageId, '<m1@pf>');
+  assert.equal(sent[0].bcc, 'bids@example.com');
+  assert.equal(sent[0].attachments[0].filename, 'p.pdf');
+  await assert.rejects(sendBidEmail({ to: 'not an address', subject: 's', attachments: [pdf] }, { env, transport }));
+  await assert.rejects(sendBidEmail({ to: 'a@b.gov', subject: 's', attachments: [] }, { env, transport }));
+  assert.equal(sent.length, 1);
+});
+
+test('agent email action: only an address it actually read is accepted', async () => {
+  const page = fakePage(); // its pages show no email address
+  const script = [
+    { action: 'email', to: 'made.up@nowhere.gov', subject: 'x' },
+    { action: 'fail', reason: 'stop' },
+  ];
+  const ai = { generateObject: async () => ({ object: script.shift(), provider: 'test', model: 'm' }) };
+  const r = await runAgent({ page, ai, goal: 'g', profile: {}, maxSteps: 5 });
+  assert.equal(r.email, undefined);
+  assert.equal(r.reason, 'stop');
+
+  const page2 = fakePage();
+  const orig = page2.send.bind(page2);
+  page2.send = async (method, params = {}) => {
+    if (method === 'Runtime.evaluate' && params.expression.includes('const SEL')) return { result: { value: { url: 'https://city.gov/rfp', title: 'RFP', elements: [], text: 'Proposals shall be submitted to Purchasing@City.gov with subject "RFP - Permit".', captcha: false } } };
+    return orig(method, params);
+  };
+  const ai2 = { generateObject: async () => ({ object: { action: 'email', to: 'purchasing@city.gov', subject: 'RFP - Permit' }, provider: 'test', model: 'm' }) };
+  const r2 = await runAgent({ page: page2, ai: ai2, goal: 'g', profile: {}, maxSteps: 3 });
+  assert.deepEqual({ to: r2.email.to, subject: r2.email.subject }, { to: 'purchasing@city.gov', subject: 'RFP - Permit' });
+});

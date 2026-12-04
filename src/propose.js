@@ -51,6 +51,9 @@ export function vendorPortals(sol) {
   if (sol.level === 'national' && sol.region === 'CA') {
     return [{ key: 'ca.canadabuys', name: 'CanadaBuys supplier registration (SAP Business Network)', url: 'https://canadabuys.canada.ca/en/how-procurement-works/register-supplier', steps: ['Register on CanadaBuys and the SAP Business Network as a foreign (US) supplier.', 'Optional: Procurement Business Number (PBN) for Canadian federal buyers.', 'Tenders that need security clearance (Contract Security Program) are not open to us without a Canadian sponsor.', 'Record the supplier number here when done.'] }];
   }
+  if (sol.level === 'national' && sol.region === 'AU') {
+    return [{ key: 'au.vic', name: 'Victorian Government tenders supplier registration', url: 'https://www.tenders.vic.gov.au/', steps: ['Register Profullstack, Inc. as a supplier on tenders.vic.gov.au (free; overseas suppliers can register).', 'Download the tender documents and lodge the response through the tender page before the closing time (Melbourne time).', 'Record the supplier login/ID here when done.'] }];
+  }
   if (sol.level === 'national' && sol.region === 'IE') {
     return [{ key: 'ie.etenders', name: 'Ireland eTenders supplier registration', url: 'https://www.etenders.gov.ie/', steps: ['Register Profullstack, Inc. on etenders.gov.ie (free).', 'Responses are uploaded there before the deadline; ESPD (European Single Procurement Document) self-declaration is usually required.', 'Record the eTenders supplier ID here when done.'] }];
   }
