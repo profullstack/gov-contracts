@@ -18,6 +18,7 @@ import { PROFILE } from './fit.js';
 import { currencyFor, formatMoney, fxRate } from './sources/intl.js';
 import { currentOrg, withOrg } from './niche.js';
 import { markdownToPdf } from './pdf.js';
+import { mailerConfigured, sendBidEmail } from './mailer.js';
 import { brand } from './brand.js';
 import { templateCoverLetter, templateSummary } from './propose.js';
 import { draftOne } from './pipeline.js';
@@ -366,13 +367,37 @@ async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEO
     // A bid from an email digest has no link: start from a web search for the buyer's own bid page.
     const startUrl = sol.url || portal?.url || `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`${sol.agency || ''} ${sol.title} ${sol.number || ''} RFP bid`.trim())}`;
     if (!sol.url) log('submitting', `no official link for this bid: searching for ${sol.agency || 'the buyer'}'s bid page`);
-    const r = await runAgent({
+    let r = await runAgent({
       page, ai, startUrl, profile, files,
       secrets: { ...companySecrets, ...portalSecrets(portal?.key || '*') },
-      goal: `Submit ${profile.legal_name}'s bid for "${sol.title}" (solicitation ${sol.number || 'n/a'}, ${sol.agency || 'the buyer'}, due ${sol.due_at || 'n/a'}). ${sol.url ? '' : 'You start on web search results: find the buyer\'s OFFICIAL page for this exact solicitation (the city/agency website or its bid portal such as PlanetBids, OpenGov, Bonfire, BidNet, DemandStar), never a third-party aggregator. '}Follow the buyer's submission instructions on the solicitation page. If the buyer uses a portal (PlanetBids, OpenGov, Bonfire, BidNet, Periscope, the county/state portal), sign in or register there (username {{portal.username}}, password {{portal.password}}, new accounts {{portal.new_password}}) and submit electronically: upload proposal_pdf as the proposal/technical response, enter the total price ${price.total} (${price.currency || 'USD'}) wherever a bid amount is asked, acknowledge addenda, and accept the standard terms and certifications. Answer questionnaire items from the profile only. If submission is ONLY by email, mail or hand delivery, stop with fail and say how it must be sent and to whom. Documents: ${docs.join(' ') || 'none'}. Finish with done and the confirmation or tracking number.`,
+      goal: `Submit ${profile.legal_name}'s bid for "${sol.title}" (solicitation ${sol.number || 'n/a'}, ${sol.agency || 'the buyer'}, due ${sol.due_at || 'n/a'}). ${sol.url ? '' : 'You start on web search results: find the buyer\'s OFFICIAL page for this exact solicitation (the city/agency website or its bid portal such as PlanetBids, OpenGov, Bonfire, BidNet, DemandStar), never a third-party aggregator. '}Follow the buyer's submission instructions on the solicitation page. If the buyer uses a portal (PlanetBids, OpenGov, Bonfire, BidNet, Periscope, the county/state portal), sign in or register there (username {{portal.username}}, password {{portal.password}}, new accounts {{portal.new_password}}) and submit electronically: upload proposal_pdf as the proposal/technical response, enter the total price ${price.total} (${price.currency || 'USD'}) wherever a bid amount is asked, acknowledge addenda, and accept the standard terms and certifications. Answer questionnaire items from the profile only. If proposals are submitted by email, use the email action with the exact address and subject line from the instructions. If submission is ONLY by mail or hand delivery, stop with fail and say how it must be sent. Documents: ${docs.join(' ') || 'none'}. Finish with done and the confirmation or tracking number.`,
       hooks,
     });
     setSubmission(id, { shot: r.shot || null });
+    // Email-only buyers: send the bid from the company mailbox to the address the agent read.
+    if (!r.ok && r.email && mailerConfigured()) {
+      const subject = r.email.subject || `Proposal: ${sol.title}${sol.number ? ` (${sol.number})` : ''} - ${profile.legal_name}`;
+      const contact = [company.contact_name, company.contact_title].filter(Boolean).join(', ');
+      const text = [
+        'Hello,',
+        '',
+        `Please find attached ${profile.legal_name}'s proposal in response to "${sol.title}"${sol.number ? ` (${sol.number})` : ''}.`,
+        `Total firm-fixed price: ${money(price.total, price.currency)}.`,
+        '',
+        'Please confirm receipt. We are happy to answer any questions.',
+        '',
+        'Thank you,',
+        contact || profile.legal_name,
+        profile.legal_name,
+        [company.contact_email, company.phone].filter(Boolean).join(' | '),
+      ].join('\n');
+      stage('submitting');
+      log('email', `sending the proposal by email to ${r.email.to} (subject "${subject}")`);
+      const sent = await sendBidEmail({ to: r.email.to, subject, text, attachments: [files.proposal_pdf] });
+      if (sent.rejected.length) throw new Error(`the mail server rejected ${sent.rejected.join(', ')}`);
+      log('email', `sent to ${sent.accepted.join(', ')} (message ${sent.messageId})`);
+      r = { ...r, ok: true, confirmation: `Emailed to ${r.email.to} ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC (message ${sent.messageId})`, note: `Subject: ${subject}` };
+    }
     if (!r.ok) {
       const byEmail = /e-?mail|mail|hand deliver|in person/i.test(r.reason || '');
       if (byEmail) {

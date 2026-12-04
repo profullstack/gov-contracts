@@ -69,6 +69,9 @@ export function crossBorder({ country, agreements = [], gpa, ukOnly, sme, aboveT
     const domestic = agreements.some((a) => /CFTA|Canadian Free Trade/i.test(a));
     return { ok: 'check', pill: domestic ? 'Canadian suppliers may be favoured' : 'Check eligibility', note: `Cross-border: covered by ${agreements.join(', ') || 'no trade agreement'} only; foreign bids are not guaranteed equal treatment. Read the eligibility and Canadian-content clauses.` };
   }
+  if (country === 'AU') {
+    return { ok: 'yes', pill: 'Open to US suppliers (AUSFTA)', note: 'Cross-border: the Australia-US Free Trade Agreement and the WTO GPA cover state procurement above the thresholds, so US suppliers may bid. Large Victorian projects add Local Jobs First requirements. Register on the state tenders site.' };
+  }
   if (country === 'IE') {
     return { ok: 'yes', pill: 'Open to US suppliers (EU/GPA)', note: 'Cross-border: an above-threshold EU tender (TED), open to WTO GPA parties including the US. Register on etenders.gov.ie.' };
   }

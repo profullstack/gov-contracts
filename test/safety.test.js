@@ -22,12 +22,15 @@ const files = (dir) => readdirSync(dir).flatMap((f) => {
 });
 const SOURCE = [...files(join(root, 'src')), ...files(join(root, 'bin'))].map((p) => ({ p, text: readFileSync(p, 'utf8') }));
 
-test('no mail transport anywhere in the code', () => {
+test('mail goes out only through mailer.js, and only submit.js (behind the Submit click) uses it', () => {
   const forbidden = [/nodemailer/i, /\bsmtp\b/i, /sendmail/i, /\bimapflow\b/i, /\bresend\b/i];
   for (const { p, text } of SOURCE) {
-    if (p.endsWith('safety.js')) continue;
+    if (p.endsWith('safety.js') || p.endsWith('src/mailer.js')) continue;
     for (const rx of forbidden) assert.ok(!rx.test(text), `${p} matches ${rx}`);
+    if (/from '\.\/mailer\.js'|sendBidEmail/.test(text)) assert.ok(p.endsWith('src/submit.js'), `${p} sends mail; only submit.js may`);
   }
+  const mailer = SOURCE.find(({ p }) => p.endsWith('src/mailer.js')).text;
+  assert.ok(!/imapflow|readMail|fetchMail/i.test(mailer), 'the mailer only sends');
 });
 
 test('the pipeline (ingest, read, score, draft) never starts a submission', () => {

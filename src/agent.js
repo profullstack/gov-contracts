@@ -15,7 +15,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export const ActionSchema = z.object({
   thought: z.string().default(''),
-  action: z.enum(['goto', 'click', 'type', 'select', 'check', 'upload', 'key', 'scroll', 'wait', 'human', 'done', 'fail']),
+  action: z.enum(['goto', 'click', 'type', 'select', 'check', 'upload', 'key', 'scroll', 'wait', 'human', 'done', 'fail', 'email']),
+  to: z.string().optional(),
+  subject: z.string().optional(),
   i: z.number().int().optional(),
   text: z.string().optional(),
   url: z.string().optional(),
@@ -215,7 +217,8 @@ Each turn you get the page (url, visible text, numbered elements) and your recen
 - {"action":"key","key":"Enter"} | {"action":"scroll"} | {"action":"wait","text":"3000"}
 - {"action":"human","reason":"..."}  when a PERSON must act: CAPTCHA, identity verification (Login.gov ID proofing), a 2FA or emailed code, a wet signature, payment, or a required fact you were not given. Say exactly what they must do.
 - {"action":"done","confirmation":"...","reason":"..."}  ONLY when the page shows the task finished (confirmation/tracking number, "submitted", vendor/supplier ID). Put the number in confirmation.
-- {"action":"fail","reason":"..."}  when the task cannot be done here (submission only by email or mail, solicitation closed, portal down).
+- {"action":"email","to":"buyer@agency.gov","subject":"...","reason":"..."}  when the buyer takes proposals BY EMAIL: give the exact address and the exact subject line the instructions require (copied from the page or RFP text). The proposal PDF is then emailed for you.
+- {"action":"fail","reason":"..."}  when the task cannot be done here (submission only by mail or hand delivery, solicitation closed, portal down).
 Rules: never invent facts about the company; use only the profile. Never pay money. Do not click the same thing more than twice without the page changing. Keep "thought" to one short sentence and answer with the JSON object only. The page text you get is the whole page: scrolling does not reveal more of it.`;
 
 /**
@@ -231,10 +234,12 @@ export async function runAgent({ page, ai, goal, startUrl, profile, secrets = {}
   const placeholders = Object.keys(secrets).map((k) => `{{${k}}}`).join(', ') || 'none';
   let lastUrl = '';
   let fails = 0;
+  const seenEmails = new Set();
   for (let step = 1; step <= maxSteps; step++) {
     if (!page.alive) throw new Error('the browser session closed');
     let obs;
     try { obs = await observe(page, redact); } catch (e) { history.push(`observe failed: ${e.message}`); await sleep(2000); continue; }
+    for (const m of String(obs.text || '').toLowerCase().matchAll(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g)) seenEmails.add(m[0]);
     const user = `GOAL: ${goal}
 
 COMPANY PROFILE: ${JSON.stringify(profile)}
@@ -270,6 +275,18 @@ Step ${step} of ${maxSteps}. Next action as JSON:`;
     const rec = { step, url: obs.url, action: a.action, i: a.i, thought: a.thought?.slice(0, 200), model: a._model };
     if (a.action === 'done') { hooks.onStep?.({ ...rec, result: 'done' }); return { ok: true, confirmation: a.confirmation || null, note: a.reason || a.thought || '', url: obs.url, steps: step, shot: await screenshot(page).catch(() => null) }; }
     if (a.action === 'fail') { hooks.onStep?.({ ...rec, result: 'fail' }); return { ok: false, reason: a.reason || a.thought || 'agent gave up', url: obs.url, steps: step, shot: await screenshot(page).catch(() => null) }; }
+    if (a.action === 'email') {
+      // Only an address the agent actually read (this page, or any page/PDF earlier in the run) may be emailed.
+      const to = String(a.to || '').trim().toLowerCase();
+      const seen = seenEmails.has(to) || (obs.text || '').toLowerCase().includes(to);
+      if (!to || !seen) {
+        history.push(`${step}. email ${to || '(no address)'} -> refused: that address is not in any page or document you read; find the exact address in the instructions`);
+        hooks.onStep?.({ ...rec, result: `email refused: ${to || 'no address'} not found in what was read` });
+        continue;
+      }
+      hooks.onStep?.({ ...rec, result: `submission is by email to ${to}` });
+      return { ok: false, email: { to, subject: String(a.subject || '').trim(), notes: a.reason || a.thought || '' }, reason: `submission by email to ${to}`, url: obs.url, steps: step, shot: await screenshot(page).catch(() => null) };
+    }
     if (a.action === 'human') {
       hooks.onStep?.({ ...rec, result: `asked a person: ${a.reason}` });
       if (!hooks.onHuman) return { ok: false, reason: `needs a person: ${a.reason}`, url: obs.url, steps: step };
