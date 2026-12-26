@@ -67,6 +67,8 @@ operator (GOV_CONTRACTS_KEY):
   gov-contracts proposal <id>          markdown of a draft (proposal id or solicitation id)
   gov-contracts draft <solicitation id>
   gov-contracts submit <solicitation id> [--price 12345]   one click: agents register + submit
+  gov-contracts autopilot                show the standing authorization and its guardrails
+  gov-contracts autopilot on|off [--min-fit 70 --max-price 50000|none --per-day 10 --concurrent 2 --orgs a,b --no-url --no-notify]
   gov-contracts submission <id>        status, steps, what the agent needs from you
   gov-contracts continue <id> [note]   after you did the step in the live browser
   gov-contracts submissions
@@ -241,6 +243,20 @@ const commands = {
   async proposal() { process.stdout.write(await call(`/api/v1/proposals/${encodeURIComponent(pos[0] || '')}?format=md`, { raw: true })); },
   async draft() { console.log(JSON.stringify(await call(`/api/v1/solicitations/${encodeURIComponent(pos[0] || '')}/draft`, { method: 'POST' }), null, 2)); },
   async submit() { console.log(JSON.stringify(await call(`/api/v1/solicitations/${encodeURIComponent(pos[0] || '')}/submit`, { method: 'POST', body: flags.price ? { price: Number(flags.price) } : {} }), null, 2)); },
+  async autopilot() {
+    // `autopilot` reads; `autopilot on|off [--min-fit --max-price --per-day --concurrent --orgs a,b --no-url --no-notify]` sets.
+    const sub = (pos[0] || '').toLowerCase();
+    if (sub !== 'on' && sub !== 'off') return console.log(JSON.stringify(await call('/api/v1/autopilot'), null, 2));
+    const body = { enabled: sub === 'on' };
+    if (flags['min-fit'] != null) body.min_fit = Number(flags['min-fit']);
+    if (flags['max-price'] != null) body.max_price_usd = flags['max-price'] === 'none' ? null : Number(flags['max-price']);
+    if (flags['per-day'] != null) body.max_per_day = Number(flags['per-day']);
+    if (flags.concurrent != null) body.max_concurrent = Number(flags.concurrent);
+    if (flags.orgs != null) body.orgs = String(flags.orgs).split(',').map((s) => s.trim()).filter(Boolean);
+    body.require_url = !flags['no-url'];
+    body.notify = !flags['no-notify'];
+    console.log(JSON.stringify(await call('/api/v1/autopilot', { method: 'POST', body }), null, 2));
+  },
   async submission() {
     const b = await call(`/api/v1/submissions/${encodeURIComponent(pos[0] || '')}`);
     if (flags.json) return out(b);
