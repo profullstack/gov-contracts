@@ -142,6 +142,11 @@ CREATE TABLE IF NOT EXISTS runs (
   detail TEXT,
   at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,              -- e.g. 'autopilot'
+  value TEXT NOT NULL,              -- JSON
+  updated_at TEXT NOT NULL
+);
 `);
   // 0.2.0: niche match per solicitation (niche.js), refreshed when the profile changes.
   const cols = new Set(db.prepare('PRAGMA table_info(solicitations)').all().map((c) => c.name));
@@ -496,9 +501,37 @@ export function deleteSession(token) {
   if (token) openDb().prepare('DELETE FROM sessions WHERE hash = ?').run(sha(token));
 }
 
+/* --------------------------------------------------------------- settings -- */
+
+/** A JSON setting by key, or `fallback` when unset. */
+export function getSetting(key, fallback = null) {
+  const r = openDb().prepare('SELECT value FROM settings WHERE key = ?').get(String(key));
+  return r ? pj(r.value, fallback) : fallback;
+}
+/** Store a JSON setting. Returns the value. */
+export function setSetting(key, value) {
+  openDb().prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(String(key), j(value), now());
+  return value;
+}
+
+/** How many submissions are mid-flight (not yet finished). Caps autopilot concurrency. */
+export function activeSubmissionCount() {
+  return openDb().prepare(`SELECT COUNT(*) AS n FROM submissions WHERE status NOT IN ('submitted', 'submitted_by_human', 'failed', 'cancelled', 'declined')`).get().n;
+}
+/** How many submissions were created on or after an ISO time (for a per-day cap). */
+export function submissionsSince(iso) {
+  return openDb().prepare('SELECT COUNT(*) AS n FROM submissions WHERE created_at >= ?').get(String(iso)).n;
+}
+/** Solicitation ids with a submission that is active or already won (never auto-submit twice). */
+export function solicitationsWithSubmission() {
+  return new Set(openDb().prepare(`SELECT DISTINCT solicitation_id FROM submissions
+    WHERE status NOT IN ('failed', 'cancelled', 'declined')`).all().map((r) => r.solicitation_id));
+}
+
 /** For tests. */
 export function _reset() {
   const d = openDb();
-  for (const t of ['submissions', 'registrations', 'interventions', 'proposals', 'documents', 'solicitations', 'sessions', 'accounts', 'runs']) d.exec(`DELETE FROM ${t}`);
+  for (const t of ['submissions', 'registrations', 'interventions', 'proposals', 'documents', 'solicitations', 'sessions', 'accounts', 'runs', 'settings']) d.exec(`DELETE FROM ${t}`);
   for (const t of ['profile', 'orgs', 'profile_pages', 'profile_pages_fts']) { try { d.exec(`DELETE FROM ${t}`); } catch { /* not created yet */ } }
 }

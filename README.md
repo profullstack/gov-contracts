@@ -27,7 +27,24 @@ An operator clicks **Submit** on `/solicitations` or `/s/:id` (or `POST /api/v1/
 
 The agent (`src/agent.js`) observes the page (numbered elements in the page and same-origin frames, visible text), asks the model for one JSON action (goto, click, type, select, check, upload, key, human, done, fail) and does it with trusted CDP input. AI is c0mpute first, Anthropic/OpenAI fallback, with backoff when a provider rate-limits. **Secrets never reach a model**: portal passwords and sensitive company fields (EIN, bank, street, ZIP, phone) appear in prompts only as `{{placeholders}}`, are substituted when typed, and are redacted if a page echoes them.
 
-The pipeline itself (ingest, read, score, draft) never starts a submission; `test/safety.test.js` keeps that true, along with operator-only submit surfaces and no mail transport.
+The pipeline itself (ingest, read, score, draft) never starts a submission on its own; `test/safety.test.js` keeps that true, along with operator-only submit surfaces. The only thing that starts a submission is an operator's authorization — the per-bid click, or Autopilot below.
+
+## Autopilot: submit without the per-bid click
+
+Autopilot is a **standing authorization**. An operator turns it on once, with guardrails, and the pipeline then submits every drafted bid that clears them — no per-bid click — using the exact same agents and flow as the one-click path. Turning it on records the operator and time as the authorization every auto-submission carries (`authorized_by` = `autopilot:<operator>`); turning it off clears it. It never changes what the agents do, the human-only line, or the price ceiling.
+
+Guardrails (all optional, sane defaults):
+
+| Guardrail | Default | Meaning |
+| --- | --- | --- |
+| `min_fit` | 70 | only bids the model scored at least this (0–100) |
+| `max_price_usd` | 50000 | a bid the agents would price **above** this is not auto-submitted — it waits as a card. `null` = no ceiling |
+| `require_url` | true | only bids with an official solicitation link; email/mail-only bids stay a card |
+| `orgs` | all | restrict to chosen organization ids |
+| `max_per_day` / `max_concurrent` | 10 / 2 | throttles, so a bad niche profile can't fan out |
+| `notify` | true | on a human handoff (CAPTCHA/ID/2FA/fee/signature) or a ceiling stop, POST a short message to `GOV_NOTIFY_WEBHOOK` (Slack/Discord/any) with the take-over link |
+
+Governments still impose steps no software can do — CAPTCHAs, Login.gov identity proofing, 2FA and emailed codes, fees, wet signatures. Autopilot does not remove those (nothing can); it makes them the *only* interruption, and pushes a notification with the live take-over link instead of stalling silently. Set it on `/queue` (the Autopilot panel), `POST /api/v1/autopilot`, or MCP `set_autopilot`; read it with `GET /api/v1/autopilot` or `get_autopilot`.
 
 ## Sources
 
@@ -95,8 +112,8 @@ The niche filter keeps the model to the bids that could matter. The model (c0mpu
 ## Surfaces
 
 - **Web / PWA**: `/` (stats, best fits in our niches), `/solicitations?niche=` (Submit per row), `/profile` (our niches), `/s/:id`, `/submissions/:id` (live), `/queue?niche=` (Sign in with CoinPay; operators by CoinPay `sub` allowlist, never email), `/p/:id` proposal. Installable.
-- **HTTP API**: `/api/v1/solicitations?niche=in|out|all|<name>`, `/profile`, `/profile/search`, `/sources`, `/stats`; operator: `/interventions?niche=`, `/proposals/:id`, `/solicitations/:id/draft`, `/solicitations/:id/submit`, `/submissions/:id` (+ `/continue`, `/cancel`), `/ingest/digest`, `/run/:job` (`profile`, `rescreen`), `POST /profile/crawl`, `POST /profile/pages`, `PUT /profile`. See `/docs`.
-- **MCP**: streamable HTTP at `/mcp`: `search_solicitations` (niche filter), `get_solicitation`, `list_sources`, `stats`, `get_profile`, `search_profile_pages`; operator (Bearer key): `list_interventions`, `get_proposal`, `resolve_intervention`, `draft_proposal`, `submit_bid`, `get_submission`, `continue_submission`, `cancel_submission`, `ingest_digest`, `crawl_profile`, `update_profile`.
+- **HTTP API**: `/api/v1/solicitations?niche=in|out|all|<name>`, `/profile`, `/profile/search`, `/sources`, `/stats`; operator: `/interventions?niche=`, `/proposals/:id`, `/solicitations/:id/draft`, `/solicitations/:id/submit`, `/submissions/:id` (+ `/continue`, `/cancel`), `/autopilot` (GET/POST), `/ingest/digest`, `/run/:job` (`profile`, `rescreen`), `POST /profile/crawl`, `POST /profile/pages`, `PUT /profile`. See `/docs`.
+- **MCP**: streamable HTTP at `/mcp`: `search_solicitations` (niche filter), `get_solicitation`, `list_sources`, `stats`, `get_profile`, `search_profile_pages`; operator (Bearer key): `list_interventions`, `get_proposal`, `resolve_intervention`, `draft_proposal`, `submit_bid`, `get_submission`, `continue_submission`, `cancel_submission`, `get_autopilot`, `set_autopilot`, `ingest_digest`, `crawl_profile`, `update_profile`.
 - **CLI + TUI**: `npx @profullstack/gov-contracts search software --niche "Agentic engineering"`, `niches`, `site <words>`, `profile crawl|set|rescreen`, `submit <id>`, `submission <id>`, `continue <id>`, `queue`, `card`, `done`, `tui`, `mcp` (stdio bridge), `serve`.
 
 Public reads: 60 a minute free, then a $1 USDC day pass (CoinPay / x402). Operators are not metered.
@@ -117,6 +134,7 @@ DB_PATH=./data/gov.db OPERATOR_API_KEY=... C0MPUTE_API_KEY=... node src/server.j
 | `C0MPUTE_API_KEY`, `C0MPUTE_MODELS`, `C0MPUTE_TIMEOUT_MS` | AI (c0mpute first) |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | AI fallback |
 | `SAM_API_KEY` | optional: official SAM.gov API |
+| `GOV_NOTIFY_WEBHOOK` | optional: Autopilot posts a short message here (Slack/Discord/any) on a human handoff or price-ceiling stop |
 | `COINPAY_X402_KEY`, `CRAWL_PAY_TO` | paid day pass past the free rate |
 | `DRAFT_MIN_FIT` (60), `DECIDE_MIN_FIT` (40) | thresholds |
 | `PROFILE_DOMAIN` (profullstack.com), `PROFILE_MAX_PAGES` (40), `PROFILE_EVERY` (7d), `PROFILE_DISABLED` | the website the niches are read from |

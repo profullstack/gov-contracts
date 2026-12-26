@@ -15,6 +15,7 @@ import { COMPANY_FIELDS, companyFromOpenProfile, createOrg, defaultOrg, deleteOr
 import { http } from './http.js';
 import { markdownToPdf } from './pdf.js';
 import { cancelSubmission, resumeInterruptedSubmissions, resumeSubmission, startSubmission, cleanForBuyer } from './submit.js';
+import { getAutopilot, setAutopilot, eligibleForAutopilot } from './autopilot.js';
 import { getDaemon, ingestDigest, ingestSource, workTick } from './pipeline.js';
 import { publicSolicitation, startDraft } from './service.js';
 import { listSources } from './sources/index.js';
@@ -22,7 +23,7 @@ import {
   documentsFor, failInterruptedSubmissions, getIntervention, getProposal, getSolicitation, getSubmission, latestProposal, latestSubmission, latestSubmissionsFor,
   listInterventions, listRegistrations, listSubmissions, logRun, nicheCounts, orgCounts, openDb, resolveIntervention, searchSolicitations, stats, submissionEvents,
 } from './store.js';
-import { HUMAN_ONLY, NEEDS_AUTHORIZATION } from './safety.js';
+import { AUTOPILOT_DEFAULTS, HUMAN_ONLY, NEEDS_AUTHORIZATION } from './safety.js';
 import { VERSION } from './version.js';
 
 openDb();
@@ -257,7 +258,31 @@ app.get('/queue', (c) => {
   const hidden = niche === 'all' ? 0 : listInterventions({ status, niche: 'all', limit: 500 }).length - (status === 'all' ? all.length : counts[status]);
   const items = status === 'all' ? all : all.filter((i) => i.status === status);
   const subs = latestSubmissionsFor([...new Set(items.map((i) => i.solicitation_id).filter(Boolean))]);
-  return html(c, queuePage({ items, status, counts, niche, org, orgs: orgList(true), hidden, niches: nicheCounts(org || undefined), profile: getProfile(org || undefined), account: op, subs }));
+  const ap = getAutopilot();
+  return html(c, queuePage({ items, status, counts, niche, org, orgs: orgList(true), hidden, niches: nicheCounts(org || undefined), profile: getProfile(org || undefined), account: op, subs, autopilot: ap, autopilotEligible: ap.enabled ? eligibleForAutopilot(ap).length : null, autopilotNotice: c.req.query('ap') }));
+});
+
+/* Turn Autopilot (standing authorization) on/off and set its guardrails. */
+app.post('/autopilot', async (c) => {
+  const op = operator(c);
+  if (!op) return needOperatorPage(c);
+  const f = await c.req.parseBody().catch(() => ({}));
+  const orgs = String(f.orgs || '').split(',').map((s) => s.trim()).filter(Boolean);
+  try {
+    setAutopilot({
+      enabled: f.enabled === 'on' || f.enabled === 'true' || f.enabled === '1',
+      min_fit: f.min_fit,
+      max_price_usd: String(f.max_price_usd ?? '').trim() === '' ? null : f.max_price_usd,
+      require_url: f.require_url === 'on' || f.require_url === 'true' || f.require_url === '1',
+      orgs: orgs.length ? orgs : null,
+      max_per_day: f.max_per_day,
+      max_concurrent: f.max_concurrent,
+      notify: f.notify === 'on' || f.notify === 'true' || f.notify === '1',
+    }, { by: op.coinpay_sub || op.id });
+  } catch (e) {
+    return c.redirect(`/queue?ap=${encodeURIComponent(String(e.message).slice(0, 80))}`, 303);
+  }
+  return c.redirect('/queue?ap=saved#autopilot', 303);
 });
 
 app.post('/queue/:id', async (c) => {
@@ -464,7 +489,7 @@ app.put('/api/v1/profile', async (c) => {
 });
 app.get('/api/v1/sources', async (c) => json(c, { data: await listSources() }));
 app.get('/api/v1/stats', (c) => json(c, { data: stats() }));
-app.get('/api/v1/rules', (c) => json(c, { data: { needs_operator_click: NEEDS_AUTHORIZATION, human_only: HUMAN_ONLY } }));
+app.get('/api/v1/rules', (c) => json(c, { data: { needs_operator_authorization: NEEDS_AUTHORIZATION, human_only: HUMAN_ONLY, autopilot: operator(c) ? getAutopilot() : { note: 'operators can enable a standing authorization (Autopilot) to submit without a per-bid click' } } }));
 
 app.get('/api/v1/interventions', (c) => {
   if (!operator(c)) return needOp(c);
@@ -526,6 +551,23 @@ app.post('/api/v1/submissions/:id/cancel', (c) => {
   if (!operator(c)) return needOp(c);
   const b = cancelSubmission(c.req.param('id'));
   return b ? json(c, { data: subJson(b) }) : json(c, { error: { code: 'not_found' } }, 404);
+});
+/* Autopilot: the standing authorization. GET reads it; POST turns it on/off and sets guardrails. */
+app.get('/api/v1/autopilot', (c) => {
+  if (!operator(c)) return needOp(c);
+  const ap = getAutopilot();
+  return json(c, { data: { ...ap, eligible_now: ap.enabled ? eligibleForAutopilot(ap).length : null }, defaults: AUTOPILOT_DEFAULTS });
+});
+app.post('/api/v1/autopilot', async (c) => {
+  const op = operator(c);
+  if (!op) return needOp(c);
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const ap = setAutopilot(body, { by: op.coinpay_sub || op.id });
+    return json(c, { data: { ...ap, eligible_now: ap.enabled ? eligibleForAutopilot(ap).length : null } });
+  } catch (e) {
+    return json(c, { error: { code: e.code || 'bad_request', message: e.message } }, 400);
+  }
 });
 app.post('/api/v1/ingest/digest', async (c) => {
   if (!operator(c)) return needOp(c);

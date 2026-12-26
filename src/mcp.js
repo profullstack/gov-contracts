@@ -15,6 +15,7 @@ import { applyPages, buildProfile, crawlRunning, getProfile, rescreen, saveProfi
 import { createOrg, deleteOrg, getOrg, listOrgs, publicOrg, renameOrg, saveCompany, setDefaultOrg } from './orgs.js';
 import { NICHE_LIBRARY } from './niche.js';
 import { cancelSubmission, resumeSubmission, startSubmission } from './submit.js';
+import { getAutopilot, setAutopilot, eligibleForAutopilot } from './autopilot.js';
 import {
   documentsFor, getProposal, getSolicitation, getSubmission, latestProposal, listInterventions, nicheCounts, orgCounts, resolveIntervention, searchSolicitations, stats,
 } from './store.js';
@@ -29,6 +30,7 @@ export const TOOL_NAMES = [
   'list_interventions', 'get_proposal', 'resolve_intervention', 'draft_proposal', 'ingest_digest',
   'get_profile', 'search_profile_pages', 'crawl_profile', 'update_profile', 'list_orgs', 'save_org', 'delete_org',
   'submit_bid', 'get_submission', 'continue_submission', 'cancel_submission',
+  'get_autopilot', 'set_autopilot',
 ];
 
 export function buildMcpServer({ isOperator = false } = {}) {
@@ -218,6 +220,25 @@ export function buildMcpServer({ isOperator = false } = {}) {
     description: 'Operator: stop a running submission and release its browser.',
     inputSchema: { id: z.string() },
   }, op(({ id }) => cancelSubmission(id)?.status ?? 'not found'));
+
+  server.registerTool('get_autopilot', {
+    description: 'Operator: read the standing authorization (Autopilot) and its guardrails, plus how many bids clear them right now.',
+    inputSchema: {},
+  }, op(() => { const ap = getAutopilot(); return { ...ap, eligible_now: ap.enabled ? eligibleForAutopilot(ap).length : null }; }));
+
+  server.registerTool('set_autopilot', {
+    description: 'Operator: turn Autopilot on/off and set guardrails. When enabled is true the pipeline submits every drafted bid that clears the guardrails with no per-bid click; this call is the standing authorization. A bid priced over max_price_usd is never auto-submitted (it waits as a card). Human steps (CAPTCHA, ID, 2FA, fees, wet signatures) still hand over the live browser.',
+    inputSchema: {
+      enabled: z.boolean().describe('turn Autopilot on or off'),
+      min_fit: z.number().min(0).max(100).optional().describe('only bids the model scored at least this (default 70)'),
+      max_price_usd: z.number().min(0).nullable().optional().describe('price ceiling in USD; null = no ceiling (default 50000)'),
+      require_url: z.boolean().optional().describe('only bids with an official link (default true)'),
+      orgs: z.array(z.string()).nullable().optional().describe('only these organization ids, or null for all'),
+      max_per_day: z.number().min(1).max(100).optional(),
+      max_concurrent: z.number().min(1).max(10).optional(),
+      notify: z.boolean().optional().describe('push a notification (GOV_NOTIFY_WEBHOOK) on a human handoff'),
+    },
+  }, op((patch) => { const ap = setAutopilot(patch, { by: 'mcp operator key' }); return { ...ap, eligible_now: ap.enabled ? eligibleForAutopilot(ap).length : null }; }));
 
   return server;
 }

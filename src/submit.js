@@ -24,11 +24,14 @@ import { brand } from './brand.js';
 import { templateCoverLetter, templateSummary } from './propose.js';
 import { draftOne } from './pipeline.js';
 import { vendorPortals } from './propose.js';
-import { DRAFT_BANNER, assertAuthorized } from './safety.js';
+import { DRAFT_BANNER, assertAuthorized, isAutopilotAuth } from './safety.js';
+import { getAutopilot, notify } from './autopilot.js';
 import {
   createSubmission, documentsFor, listSubmissions, getRegistration, getSolicitation, getSubmission, latestProposal, latestSubmission, listInterventions,
   logSubmission, queueIntervention, resolveIntervention, setProposalStatus, setRegistration, setSubmission,
 } from './store.js';
+
+const SITE_URL = (process.env.SITE_URL || 'https://gov.procurement.pit.world').replace(/\/$/, '');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ACTIVE = ['queued', 'drafting', 'pricing', 'browser', 'registering', 'submitting', 'waiting_human'];
@@ -250,6 +253,11 @@ async function waitForHuman(id, reason, url, { maxMs } = {}) {
     priority: 95,
     due_at: sol.due_at,
   });
+  // Autopilot: nobody is watching the run, so push a notification with the take-over link.
+  if (isAutopilotAuth(sub.authorized_by)) {
+    const cfg = getAutopilot();
+    if (cfg.notify) await notify(`Autopilot needs you in the browser: ${sol.title}\n${reason}`, { url: sub.takeover_url || `${SITE_URL}/submissions/${id}` }).catch(() => {});
+  }
   const end = Date.now() + (maxMs ?? Number(process.env.HANDOFF_WAIT_MS || 45 * 60_000));
   while (Date.now() < end) {
     await sleep(4000);
@@ -304,6 +312,33 @@ async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEO
     setSubmission(id, { price });
   }
   log('price', `${money(price.total, price.currency)} (${price.set_by})`);
+
+  // 2a. Autopilot price ceiling. A standing authorization never commits to a bid
+  // the agents would price above the operator's ceiling: that stays a deliberate
+  // human call. (A price the operator set by hand is already their decision.)
+  if (isAutopilotAuth(sub.authorized_by) && price.set_by !== 'operator') {
+    const cfg = getAutopilot();
+    const usdTotal = price.currency && price.currency !== 'USD' ? Math.round(Number(price.total) / (fxRate(price.currency) || 1)) : Number(price.total);
+    if (cfg.max_price_usd != null && usdTotal > cfg.max_price_usd) {
+      const ceiling = money(cfg.max_price_usd, 'USD');
+      const priced = money(price.total, price.currency);
+      log('price', `Autopilot stopped: priced ${priced} (~$${usdTotal.toLocaleString('en-US')}), above your ceiling of ${ceiling}. Left for a manual decision.`);
+      queueIntervention({
+        key: `autopilot_over_ceiling:${sol.id}`,
+        kind: 'submit_proposal',
+        solicitation_id: sol.id,
+        proposal_id: proposal.id,
+        title: `Autopilot stopped — over your price ceiling: ${sol.title}`,
+        body: `The agents priced this bid at ${priced} (~$${usdTotal.toLocaleString('en-US')}), above your Autopilot ceiling of ${ceiling}. Autopilot does not submit above the ceiling. Review the draft and, if you want to bid, submit it from the solicitation page (/s/${encodeURIComponent(sol.id)}) or raise the ceiling in Autopilot settings.`,
+        open_url: `${SITE_URL}/s/${encodeURIComponent(sol.id)}`,
+        priority: 90,
+        due_at: sol.due_at,
+      });
+      if (cfg.notify) await notify(`Autopilot stopped — ${sol.title} priced ${priced}, over your ${ceiling} ceiling. Review and submit by hand if you want it.`, { url: `${SITE_URL}/s/${encodeURIComponent(sol.id)}` }).catch(() => {});
+      setSubmission(id, { status: 'cancelled', error: `Autopilot: priced ${priced} above the ${ceiling} ceiling; review and submit manually.`, human_reason: null });
+      return getSubmission(id);
+    }
+  }
 
   // 3. The text and PDF that go out.
   const { profile, secrets: companySecrets, raw: company } = companyProfile();
@@ -430,7 +465,7 @@ async function runSubmissionAs(id, { ai = makeAi({ ...process.env, C0MPUTE_TIMEO
     log('submitted', `confirmation ${r.confirmation || 'n/a'}: ${r.note || ''}`.slice(0, 300));
     for (const kind of ['submit_proposal', 'set_price', 'sign_or_certify']) {
       const card = listInterventions({ status: 'open', kind }).find((i) => i.solicitation_id === sol.id);
-      if (card) resolveIntervention(card.id, { status: 'done', note: `Submitted by agents on the operator's click. Confirmation ${r.confirmation || 'n/a'}, price ${money(price.total, price.currency)}.`, by: sub.authorized_by });
+      if (card) resolveIntervention(card.id, { status: 'done', note: `Submitted by agents on the operator's ${isAutopilotAuth(sub.authorized_by) ? 'standing authorization (Autopilot)' : 'click'}. Confirmation ${r.confirmation || 'n/a'}, price ${money(price.total, price.currency)}.`, by: sub.authorized_by });
     }
     return getSubmission(id);
   } finally {

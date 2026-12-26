@@ -272,14 +272,35 @@ ${resolved ? `<p class="note">${h(iv.status)} ${iv.resolved_at ? h(iv.resolved_a
 
 const COPY_JS = `<script>document.addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(!b)return;const t=document.getElementById(b.dataset.copy);navigator.clipboard.writeText(t.value).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1500)})});</script>`;
 
-export async function queuePage({ items, status, counts, niche = 'in', org = '', orgs = [], hidden = 0, niches = [], profile, account, subs = {} }) {
+export async function queuePage({ items, status, counts, niche = 'in', org = '', orgs = [], hidden = 0, niches = [], profile, account, subs = {}, autopilot = null, autopilotEligible = null, autopilotNotice = '' }) {
   const qs = (o) => new URLSearchParams({ status, niche, ...(org ? { org } : {}), ...o }).toString();
   const orgChip = (v, label) => `<a class="pill${org === v ? ' fit' : ''}" href="/queue?${new URLSearchParams({ status, niche: 'in', ...(v ? { org: v } : {}) })}">${h(label)}</a>`;
   const orgName = Object.fromEntries(orgs.map((x) => [x.id, x.name]));
   const tab = (v, label) => `<a class="btn${status === v ? ' primary' : ''}" href="/queue?${qs({ status: v })}">${label}${counts[v] != null ? ` (${counts[v]})` : ''}</a>`;
   const chip = (v, label) => `<a class="pill${niche === v ? ' fit' : ''}" href="/queue?${qs({ niche: v })}">${h(label)}</a>`;
+  const ap = autopilot;
+  const ck = (on) => (on ? ' checked' : '');
+  const autopilotPanel = ap ? `<details id="autopilot" class="card"${ap.enabled ? ' open' : ''} style="padding:14px 16px;margin:12px 0">
+<summary style="cursor:pointer;font-weight:600">Autopilot — submit without a per-bid click ${ap.enabled ? '<span class="pill fit">ON</span>' : '<span class="pill">off</span>'}</summary>
+${autopilotNotice === 'saved' ? '<p class="note ok">Saved.</p>' : autopilotNotice ? `<p class="warn">${h(autopilotNotice)}</p>` : ''}
+<p class="note">A standing authorization. When on, the pipeline submits every drafted bid that clears the guardrails below — no click — with the same agents on a c0mpute browser. Governments still impose steps no software can do (CAPTCHA, Login.gov ID, 2FA codes, fees, wet signatures); on those the run hands you the live browser and, if a webhook is set, pushes a notification. A bid priced over your ceiling is never auto-submitted — it waits as a card.</p>
+${ap.enabled ? `<p class="note ok">On since ${h(String(ap.authorized_at || '').slice(0, 16).replace('T', ' '))} UTC, authorized by ${h(ap.authorized_by || 'operator')}.${autopilotEligible != null ? ` <b>${h(autopilotEligible)}</b> bid${autopilotEligible === 1 ? '' : 's'} clear the guardrails right now.` : ''}</p>` : ''}
+<form method="post" action="/autopilot">
+<div class="grid2">
+<label class="fld"><span>Autopilot</span><span><input type="checkbox" name="enabled" value="on"${ck(ap.enabled)}> submit bids automatically</span></label>
+<label class="fld"><span>Minimum fit score (0–100)</span><input type="number" name="min_fit" min="0" max="100" value="${h(ap.min_fit)}"></label>
+<label class="fld"><span>Price ceiling (USD, blank = none)</span><input type="number" name="max_price_usd" min="0" step="1000" value="${h(ap.max_price_usd ?? '')}" placeholder="50000"></label>
+<label class="fld"><span>Only bids with an official link</span><span><input type="checkbox" name="require_url" value="on"${ck(ap.require_url)}> (email/mail-only stay a card)</span></label>
+<label class="fld"><span>Max submissions per day</span><input type="number" name="max_per_day" min="1" max="100" value="${h(ap.max_per_day)}"></label>
+<label class="fld"><span>Max running at once</span><input type="number" name="max_concurrent" min="1" max="10" value="${h(ap.max_concurrent)}"></label>
+<label class="fld"><span>Notify on a human handoff</span><span><input type="checkbox" name="notify" value="on"${ck(ap.notify)}> (GOV_NOTIFY_WEBHOOK)</span></label>
+<label class="fld"><span>Only these organizations (ids, comma-separated; blank = all)</span><input type="text" name="orgs" value="${h((ap.orgs || []).join(', '))}" placeholder="all"></label>
+</div>
+<p class="row"><button class="primary">Save Autopilot</button></p>
+</form></details>` : '';
   const body = `<h1>Interventions</h1>
-<p class="lede">What is waiting on a decision. On any bid card, <b>Automate: submit with agents</b> hands the whole job to AI agents on a c0mpute browser: draft, price (or yours), vendor registration, certification, submission. Your click is the authorization; they hand you the live browser only for CAPTCHAs, ID checks and codes. Signed in as ${h(account?.name || 'operator')}. <a href="/submissions">Submissions</a></p>
+<p class="lede">What is waiting on a decision. On any bid card, <b>Automate: submit with agents</b> hands the whole job to AI agents on a c0mpute browser: draft, price (or yours), vendor registration, certification, submission. Your click is the authorization; they hand you the live browser only for CAPTCHAs, ID checks and codes. Or turn on <a href="#autopilot">Autopilot</a> to drop the per-bid click entirely. Signed in as ${h(account?.name || 'operator')}. <a href="/submissions">Submissions</a></p>
+${autopilotPanel}
 ${orgs.length > 1 ? `<div class="chips">${orgChip('', 'Every organization')}${orgs.map((x) => orgChip(x.id, x.name)).join('')}</div>` : ''}
 <div class="chips">${chip('in', 'Our niches')}${niches.slice(0, 10).map((n) => chip(n.niche, n.niche)).join('')}${chip('all', 'Everything')}</div>
 ${hidden > 0 ? `<p class="note">${h(hidden)} card${hidden === 1 ? '' : 's'} outside ${niche === 'in' ? 'our niches' : h(niche)} hidden. <a href="/queue?${qs({ niche: 'all' })}">Show everything</a> or <a href="/profile">change the niches</a> (read from ${h(profile?.domain || 'our site')}).</p>` : ''}

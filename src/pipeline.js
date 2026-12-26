@@ -12,6 +12,7 @@ import { scoreFit } from './fit.js';
 import { buildProfile, loadProfile, rescreen } from './profile.js';
 import { listOrgs } from './orgs.js';
 import { withOrg } from './niche.js';
+import { autosubmitTick } from './autopilot.js';
 import { USER_AGENT } from './http.js';
 import {
   documentsFor, dueFor, findFeedTwin, getSolicitation, logRun, openDb, saveDocument, setSolicitation, upsertSolicitation,
@@ -87,9 +88,9 @@ function readyToDraft(limit) {
     AND (due_at IS NULL OR due_at >= ?) ORDER BY fit_score DESC, due_at ASC LIMIT ?`).all(DRAFT_MIN(), new Date().toISOString().slice(0, 10), limit).map((r) => getSolicitation(r.id));
 }
 
-/** One pass of the work loop: read a few, score one, draft one. */
+/** One pass of the work loop: read a few, score one, draft one, then let Autopilot submit. */
 export async function workTick({ read = 3, score = 1, draft = 1 } = {}) {
-  const done = { read: 0, scored: 0, drafted: 0, errors: 0 };
+  const done = { read: 0, scored: 0, drafted: 0, submitted: 0, errors: 0 };
   for (const s of dueFor('new', read)) {
     try { await readOne(s); done.read++; } catch (e) { done.errors++; setSolicitation(s.id, { status: 'error', error: String(e?.message || e).slice(0, 300) }); }
   }
@@ -100,7 +101,9 @@ export async function workTick({ read = 3, score = 1, draft = 1 } = {}) {
   for (const s of readyToDraft(draft)) {
     try { await draftOne(s, { ai }); done.drafted++; } catch (e) { done.errors++; setSolicitation(s.id, { error: String(e?.message || e).slice(0, 300) }); }
   }
-  if (done.read || done.scored || done.drafted || done.errors) logRun('work', done.errors === 0, done);
+  // Standing authorization (off unless an operator turned it on): submit bids that clear every guardrail.
+  try { const a = await autosubmitTick(); done.submitted = a.started || 0; } catch (e) { done.errors++; logRun('autopilot', false, String(e?.message || e).slice(0, 200)); }
+  if (done.read || done.scored || done.drafted || done.submitted || done.errors) logRun('work', done.errors === 0, done);
   return done;
 }
 
